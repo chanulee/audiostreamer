@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>LOVELACE AS-008 case designer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0d0d0d; --panel:#171615; --line:#2b2926; --text:#e9e4dc;
+          --dim:#9a938a; --accent:#ff9a7a; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+               font:13px/1.4 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; }
+  #app { display:flex; height:100%; }
+  #view { flex:1; position:relative; min-width:0; }
+  #view canvas { display:block; width:100%; height:100%; }
+  #panel { width:320px; overflow-y:auto; background:var(--panel);
+           border-left:1px solid var(--line); padding:14px 16px 24px; }
+  h1 { font-size:14px; margin:0 0 2px; letter-spacing:.04em; }
+  .sub { color:var(--dim); font-size:11px; margin-bottom:12px; }
+  h2 { font-size:11px; text-transform:uppercase; letter-spacing:.08em;
+       color:var(--dim); margin:18px 0 6px; font-weight:600; }
+  .row { margin:8px 0 10px; }
+  .row label { display:flex; justify-content:space-between; gap:8px; }
+  .row label span.v { color:var(--accent); font-variant-numeric:tabular-nums; }
+  .hint { color:var(--dim); font-size:11px; margin-top:1px; }
+  .pmin { color:#8fb39a; }
+  .lowrow .pmin { color:#ff7b6b; }
+  .row label span.v.low { color:#ff7b6b; }
+  input[type=range] { width:100%; accent-color:var(--accent); margin:4px 0 0; }
+  select { width:100%; margin-top:4px; background:#24221f; color:var(--text);
+           border:1px solid #3a3733; border-radius:6px; padding:5px; font:inherit; }
+  .check { display:flex; align-items:center; gap:8px; margin:6px 0; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; }
+  button, a.btn { background:#24221f; color:var(--text); border:1px solid #3a3733;
+           border-radius:6px; padding:6px 10px; font:inherit; cursor:pointer; text-decoration:none; }
+  button:hover, a.btn:hover { border-color:var(--accent); }
+  #status { position:absolute; left:12px; bottom:10px; color:var(--dim);
+            font-size:11px; pointer-events:none; white-space:pre; }
+  #stats { position:absolute; left:12px; top:10px; font-size:12px;
+           pointer-events:none; white-space:pre; line-height:1.5; }
+  #warn { color:#ffb36b; }
+  #busy { position:absolute; right:12px; top:10px; color:var(--accent);
+          font-size:11px; display:none; }
+  textarea { width:100%; height:70px; background:#0f0f0e; color:var(--dim);
+             border:1px solid var(--line); border-radius:6px; font:11px ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="view">
+    <div id="stats"></div>
+    <div id="busy">CAD 계산 중…</div>
+    <div id="status">드래그: 회전 · 우클릭/Shift 드래그: 이동 · 휠: 확대</div>
+  </div>
+  <div id="panel">
+    <h1>LOVELACE AS-008 케이스</h1>
+    <div class="sub">OpenCascade B-rep(정확한 곡면) 모델. 슬라이더를 놓으면 로컬 서버가 다시 만들고 STEP/STL도 함께 저장합니다.<br>
+    출력 기준: Bambu, 0.4 mm 노즐 · 0.2 mm 레이어 (레진도 가능). 상판·하판은 분할면(평평한 면)을 베드에, 버튼 캡은 기본으로 상판과 한 번에 출력(가는 탭 2개, 첫 누름에 끊어짐). 상판 보드 공간 천장과 하판 PCB 자리 바닥은 서포트(빌드 플레이트에서만)로 받칩니다. 레진은 30–45° 기울여 분할면 쪽에 서포트. 초록 글씨가 최소값이고, 그보다 작으면 빨갛게 표시됩니다.</div>
+
+    <div class="btns">
+      <button data-preset="organic">오가닉 아일랜드</button>
+      <button data-preset="islands">아일랜드</button>
+    </div>
+
+    <h2>패드 (아일랜드)</h2>
+    <label class="check"><input type="checkbox" id="blob" checked> 오가닉 덩어리: 부품마다 제 높이로 부드럽게 녹아 붙은 하나의 곡면 (끄면 평평한 아일랜드)</label>
+    <div class="row"><label><span>오가닉 곡면 방식</span></label>
+      <select id="surface">
+        <option value="pillow">필로우: 패드마다 정확히 평평한 윗면 + 같은 옆면 곡선, 가까운 패드는 한 판으로 (출력 깔끔)</option>
+        <option value="melt">녹임: 부품 상자를 smooth union으로 녹임 (예전 방식)</option>
+      </select></div>
+    <div id="islandRows"></div>
+    <h2>상판 안쪽</h2>
+    <div class="row"><label><span>안쪽 천장</span></label>
+      <select id="cavityStyle">
+        <option value="hollow">비움: 보드 위를 바깥 면에서 고른 두께(판이 덮는 최소 두께)만 남기고 다 비움 (안쪽에 부품 모양 단이 없음)</option>
+        <option value="clean">정리: 판 아래는 천장 하나, 패드 아래는 패드마다 천장 하나</option>
+        <option value="terrace">계단: 작은 부품마다 0.4 mm 단위 계단 (예전 방식)</option>
+      </select></div>
+    <div id="cavityRows"></div>
+
+    <h2>판 — 두 판을 코너 나사로 조임</h2>
+    <div id="plateRows"></div>
+    <div class="row"><label><span>나사 머리 자리 (상판)</span></label>
+      <select id="headRecess">
+        <option value="counterbore">카운터보어: 소켓 캡 나사 머리가 면 아래로 들어감</option>
+        <option value="countersink">카운터싱크: 접시머리 나사 (90°)</option>
+        <option value="none">없음: 머리가 위에 드러남</option>
+      </select></div>
+    <label class="check"><input type="checkbox" id="nut" checked> 하판에 육각 너트 포켓 (끄면 너트가 밖으로 드러남)</label>
+    <label class="check"><input type="checkbox" id="silhouette" checked> 하판 PCBA 실루엣</label>
+    <label class="check"><input type="checkbox" id="melt" checked> 하판 실루엣·로고도 녹임 (윗면과 같은 방식의 하나의 곡면)</label>
+
+    <h2>로고 (하판 양각)</h2>
+    <label class="check"><input type="checkbox" id="logo" checked> LOVELACE 로고 (아래에서 읽히게 좌우 반전)</label>
+    <label class="check"><input type="checkbox" id="logoMelt" checked> 로고도 녹임 (끄면 옆면이 곧은 또렷한 양각)</label>
+    <div id="logoRows"></div>
+
+    <h2>고리 구멍</h2>
+    <label class="check"><input type="checkbox" id="ring" checked> 고리용 슬롯</label>
+    <select id="ringSide">
+      <option value="top">위 (안테나 쪽, 커넥터가 아래로)</option>
+      <option value="left">왼쪽</option>
+      <option value="right">오른쪽</option>
+    </select>
+    <div id="ringRows"></div>
+
+    <h2>버튼 · LED · 커넥터</h2>
+    <label class="check"><input type="checkbox" id="btn" checked> 버튼</label>
+    <div class="row"><label><span>버튼 방식</span></label>
+      <select id="btnMode">
+        <option value="cap">버튼 캡: 따로 출력하는 작은 캡, 플랜지로 빠지지 않음</option>
+        <option value="flex">플렉셔: 상판에 U자 홈을 파서 남긴 혀가 휘며 눌림 (따로 출력할 부품 없음)</option>
+      </select></div>
+    <div class="row"><label><span>버튼 캡 출력</span></label>
+      <select id="btnPrint">
+        <option value="inplace">상판과 한 번에: 자리에 끼운 채로 출력, 가는 탭 2개가 첫 누름에 끊어짐</option>
+        <option value="separate">따로: 작은 캡을 따로 출력해서 조립</option>
+      </select></div>
+    <div class="row"><label><span>혀 방향 (고정되는 쪽)</span></label>
+      <select id="flexDir">
+        <option value="+x">오른쪽</option>
+        <option value="-x">왼쪽</option>
+        <option value="+y">위</option>
+        <option value="-y">아래</option>
+      </select></div>
+    <div id="flexRows"></div>
+    <div id="keyRows"></div>
+    <div class="row"><label><span>LED</span></label>
+      <select id="ledMode">
+        <option value="window">얇은 창: 안쪽에서 파서 표면 아래로 빛이 비침</option>
+        <option value="hole">작은 구멍 Ø1.4</option>
+        <option value="none">없음</option>
+      </select></div>
+    <div id="ioRows"></div>
+    <label class="check"><input type="checkbox" id="usbRelief"> 하판 앞 벽에도 USB-C 개구 (두꺼운 케이블 몰딩이 분할면 아래에서 걸리면 켜기)</label>
+    <div class="row"><label><span>보드 고정 (H1)</span></label>
+      <select id="h1">
+        <option value="dowel">다웰: 양쪽에 Ø1.9 구멍, 1.75 mm 필라멘트 토막을 꽂음 (두 판 모두 평평한 면으로 출력)</option>
+        <option value="pin">핀: 하판 핀이 H1을 지나 상판 소켓에 끼워짐 (하판을 평평하게 눕힐 수 없음)</option>
+        <option value="none">없음 (판 사이에 끼움만)</option>
+      </select></div>
+
+    <h2>보기</h2>
+    <div id="viewRows"></div>
+    <label class="check"><input type="checkbox" id="showPcb" checked> PCBA 보이기</label>
+    <label class="check"><input type="checkbox" id="showTop" checked> 상판</label>
+    <label class="check"><input type="checkbox" id="showBottom" checked> 하판</label>
+    <label class="check"><input type="checkbox" id="showButton" checked> 버튼 캡</label>
+    <label class="check"><input type="checkbox" id="showHw" checked> M2 나사·너트</label>
+    <label class="check"><input type="checkbox" id="clip"> 단면 (X 방향)</label>
+
+    <h2>전체 모델 (조립 상태: 상판·하판·버튼·PCBA·나사)</h2>
+    <div class="btns">
+      <button id="dlGlb">전체 모델 GLB</button>
+      <button id="dlStl">전체 모델 STL</button>
+      <button id="toStudio" title="조립 모델을 out/assembly.glb로 저장하고 경로 추적 렌더 스튜디오를 엽니다">렌더 스튜디오로 →</button>
+    </div>
+    <div class="sub">GLB는 부품마다 이름·색이 들어간 glTF (미터 단위, Y 위). 케이스는 화면용보다 촘촘한 메시에 실제 곡면에서 구한 법선을 넣어 렌더러에서 매끈하게 보입니다(10–20초). STL은 한 덩어리 메시(mm).</div>
+    <h2>내보내기 (누르면 그때 STEP/STL을 out/에 쓰고 내려받음)</h2>
+    <div class="btns" id="files"></div>
+    <h2>현재 값</h2>
+    <textarea id="params" readonly></textarea>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from './vendor/three/build/three.module.js';
+
+const SLIDERS = {
+  cavityRows: [
+    ['cavityGrow', '안쪽 여유 (작은 부품)', 0, 2, 0.1, 1.6, 'mm', '패드 밖 작은 부품 자리를 공차보다 이만큼 더 넓게. 0이고 합치기도 0이면 부품마다 딱 맞는 자리'],
+    ['cavityMerge', '안쪽 합치기 거리', 0, 4, 0.1, 1.5, 'mm', '이 두 배보다 가까운 자리끼리 하나로 합침. 천장 높이는 0.4 mm 단위로 올림'],
+  ],
+  islandRows: [
+    ['wall', '살 두께', 0.6, 4, 0.1, 1.8, 'mm', '부품 외곽에서 패드 옆면까지', 0.8],
+    ['organic', '녹임 반경', 0, 6, 0.1, 3.0, 'mm', '오가닉: 부품끼리·판과 녹아 붙는 정도 / 아일랜드: 오목 모서리 반경'],
+    ['flankW', '패드 옆면 폭 (필로우)', 0.8, 4, 0.1, 2.0, 'mm', '평평한 윗면 가장자리에서 판까지 옆면 S 곡선의 폭. 모든 패드에 같은 값 (예전 패드 외곽을 넘지 않게 자동으로 제한)'],
+    ['blend', '패드 만나는 곳 필렛 (필로우)', 0, 2.5, 0.1, 1.5, 'mm', '두 패드 옆면이 만나는 골을 둥글게'],
+    ['levelMerge', '높이 합치기 (필로우)', 0, 2.5, 0.05, 1.0, 'mm', '바로 옆(연결 거리 안) 더 높은 패드와 차이가 이보다 작으면 그 높이로 맞춤 (단 수를 줄임, 1.5 넘으면 큰 판 하나로 합쳐짐)'],
+    ['gridStep', '곡면 제어점 간격 (오가닉)', 0.5, 0.9, 0.05, 0.8, 'mm', '작을수록 높이맵을 촘촘히 따름·느림'],
+    ['layerH', '출력 레이어 높이', 0, 0.32, 0.04, 0.2, 'mm', '패드 윗면·하판 실루엣·로고 면을 슬라이스 면 사이(분할면에서 n층 + 1/4층)에 둠: 평평한 윗면에 한 층이 얼룩처럼 더 생기지 않게 · 0이면 끔'],
+    ['cornerR', '패드 코너 반경 (아일랜드)', 0.8, 6, 0.1, 1.6, 'mm', ''],
+    ['gap', '연결 거리', 0, 8, 0.1, 3.0, 'mm', '이보다 가까운 패드끼리 한 덩어리'],
+    ['topFillet', '패드 윗모서리 필렛 (아일랜드)', 0, 3, 0.1, 0.8, 'mm', ''],
+    ['baseFillet', '패드 밑 필렛', 0, 3, 0.1, 0.4, 'mm', '패드·실루엣이 판과 만나는 안쪽 모서리'],
+    ['skin', '판이 덮는 최소 두께', 0.2, 2, 0.1, 0.8, 'mm', '이보다 얇게 덮이는 부품은 패드로 올림', 0.6],
+    ['clear', '공차', 0.05, 0.8, 0.05, 0.4, 'mm', '부품·보드와 안쪽 면 사이 (레진은 0.2까지 줄여도 됨)', 0.2],
+    ['boardGapZ', '보드 두께 방향 여유', 0, 0.8, 0.05, 0.5, 'mm', '보드는 하판 바닥에 앉고, 상판이 보드를 누르는 H1 기둥 끝이 보드 윗면에서 이만큼 떠 있음 (PCB 두께 공차 ±0.16, 출력 오차, 휨)'],
+  ],
+  plateRows: [
+    ['flangeTop', '판 윗면 높이', 2.5, 7, 0.1, 4.0, 'mm', '보드 밑면에서 판 윗면까지 (분할 높이를 바꿔도 겉모양은 그대로)'],
+    ['flangeBot', '판 밑면 깊이', 1, 5, 0.1, 1.6, 'mm', '보드 밑면에서 판 밑면까지 = 보드 밑 바닥 두께 (1.6이면 하판 가장자리 두께 = 상판)', 1.2],
+    ['split', '하판 PCB 자리 깊이 (분할 높이)', 0, 1.6, 0.1, 1.2, 'mm', '보드 밑면 = 0, 윗면 = 1.6. 0보다 크면 하판에 보드가 들어앉는 자리가 그만큼 파임'],
+    ['margin', '판 여백', 3, 14, 0.5, 7, 'mm', '부품 외곽에서 판 가장자리까지 (앞쪽은 커넥터 면에 맞춤)'],
+    ['plateR', '판 코너 반경', 0, 12, 0.5, 5, 'mm', ''],
+    ['plateOrganic', 'AUX 쪽 곡선 반경', 1.2, 12, 0.1, 3, 'mm', '판 앞선이 AUX 면까지 내려가는 S 곡선'],
+    ['plateEdge', '판 모서리 필렛', 0, 2, 0.05, 0.6, 'mm', ''],
+    ['seam', '이음매 필렛', 0, 0.6, 0.05, 0.3, 'mm', '두 판이 만나는 선'],
+    ['lip', '커넥터 앞 립 두께', 0.4, 2, 0.1, 1.0, 'mm', '커넥터 면 앞에 남는 두께 (플러그가 끝까지 들어가려면 1.0 이하)', 0.8],
+    ['frontWall', '앞 벽 두께', 0.4, 3, 0.1, 2.0, 'mm', '보드 공간과 앞면 사이 상판 벽. 립보다 두꺼우면 판 앞선이 나오고 USB-C에 플러그 홈이 생김', 1.2],
+    ['screwD', '코너 나사', 2, 3, 0.5, 2, 'M', ''],
+    ['holeInset', '나사 구멍 위치 (모서리에서)', 2, 8, 0.1, 4.8, 'mm', '패드와 겹치면 안쪽으로 자동 이동', 2.4],
+    ['tabLift', '탭 나사 구멍 올림', 0, 12, 0.5, 5.0, 'mm', '패드를 피해 탭이 생긴 모서리에서 구멍을 판 변을 따라 이만큼 올림. 탭은 구멍 중심 사다리꼴, 양 끝은 AUX 쪽 곡선 반경과 같은 S 곡선'],
+    ['sideCut', '탭 쪽 변 홈 깊이', 0, 3, 0.1, 1.5, 'mm', '탭이 있는 변을 위쪽 나사 아래부터 모서리까지 깎고, 탭만 그 위로 나옴 (0이면 없음)'],
+    ['tabCorner', '탭 아래 모서리 반경', 1, 8, 0.5, 4.0, 'mm', '탭 아래, 깎인 변이 앞선으로 꺾이는 모서리'],
+    ['bottomRise', '하판 실루엣 돌출', 0, 3, 0.1, 1.2, 'mm', '아일랜드 모양이 하판 아래로 살짝 튀어나옴', 0.4],
+    ['silGrow', '하판 실루엣 = PCBA 외곽 +', 0, 4, 0.1, 1.6, 'mm', '보드 + 밖으로 튀어나온 부품(안테나 끝, AUX 잭)을 이만큼 키운 모양. 판 가장자리에서는 항상 띄움'],
+    ['silR', '하판 실루엣 코너 반경', 0, 8, 0.5, 3.0, 'mm', ''],
+  ],
+  logoRows: [
+    ['logoW', '로고 폭', 6, 30, 0.5, 16, 'mm', '', 8],
+    ['logoH', '로고 높이 (양각)', 0.2, 1.5, 0.1, 1.0, 'mm', '녹인 로고는 가장자리가 둥글어지니 조금 높게', 0.4],
+    ['logoX', '로고 위치 X', -20, 20, 0.5, 0, 'mm', '가장 큰 실루엣 중심 기준'],
+    ['logoY', '로고 위치 Y', -20, 20, 0.5, 0, 'mm', ''],
+  ],
+  ringRows: [
+    ['tab', '탭 길이', 0, 25, 0.5, 11, 'mm', ''],
+    ['slotL', '슬롯 길이', 5, 30, 0.5, 22, 'mm', ''],
+    ['slotW', '슬롯 높이', 2, 10, 0.1, 6.0, 'mm', ''],
+    ['slotR', '슬롯 코너 반경', 0.3, 5, 0.1, 2.2, 'mm', ''],
+    ['slotFillet', '슬롯 가장자리 필렛', 0, 1.5, 0.05, 0.8, 'mm', ''],
+    ['slotEdge', '슬롯 ~ 판 가장자리', 1.0, 8, 0.1, 3.2, 'mm', '', 1.6],
+  ],
+  flexRows: [
+    ['flexL', '혀 길이 (고정점 ~ 끝)', 6, 16, 0.5, 10, 'mm', '길수록 부드럽게 눌리고 덜 갈라짐'],
+    ['flexW', '혀 폭', 3, 9, 0.5, 6, 'mm', ''],
+    ['flexT', '혀 두께', 0.8, 2, 0.1, 1.2, 'mm', '안쪽에서 깎아 이 두께로. 변형률 2 % 이하 권장 (PLA)', 1.0],
+    ['flexSlot', 'U자 홈 폭', 0.4, 1.5, 0.05, 0.8, 'mm', '', 0.6],
+    ['flexTip', '스위치 중심 ~ 혀 끝', 0.8, 4, 0.1, 1.6, 'mm', '옆 부품 패드와 홈 사이 살을 남기도록'],
+  ],
+  keyRows: [
+    ['keyD', '버튼 캡 지름 (캡 방식)', 2.5, 6, 0.1, 4.0, 'mm', '', 3.0],
+    ['keyRise', '버튼 캡 돌출 (캡 방식)', 0, 2, 0.1, 0.6, 'mm', '', 0.4],
+    ['ledSkin', 'LED 창 남길 두께', 0.2, 1.5, 0.05, 0.6, 'mm', '얇은 창 모드. 빛이 비치려면 0.4–0.6', 0.4],
+  ],
+  ioRows: [
+    ['reliefW', 'USB-C 개구 폭', 9.6, 14, 0.1, 11.0, 'mm', '케이블 몰딩이 들어가는 크기 (USB-C 규격 최대 12.35)'],
+    ['reliefH', 'USB-C 개구 높이', 3.9, 8, 0.1, 6.6, 'mm', '케이블 몰딩 최대 6.5. 분할면 아래는 하판이 막음'],
+    ['auxD', 'AUX 개구 지름', 4, 8, 0.1, 6.0, 'mm', ''],
+    ['openFillet', '개구 가장자리 필렛', 0, 1, 0.05, 0.4, 'mm', 'USB-C·AUX 입구 둥근 테두리 (위 지붕이 얇으면 자동으로 줄어듦)'],
+  ],
+  viewRows: [
+    ['quality', '곡면 품질', 0.5, 3, 0.5, 1, '', '높을수록 촘촘한 메시 (STL에도 적용)'],
+    ['explode', '분해 보기', 0, 25, 0.5, 0, 'mm', ''],
+    ['opacity', '케이스 불투명도', 0.1, 1, 0.05, 1, '', ''],
+    ['clipX', '단면 위치 X', -8, 45, 0.25, 26.25, 'mm', '26.25 = 버튼 중심'],
+  ],
+};
+const PRESETS = {
+  organic: { blob: true, wall: 1.6, organic: 3.0, gap: 3.5 },
+  islands: { blob: false, wall: 1.6, cornerR: 1.6, organic: 0, gap: 0, topFillet: 0.8, baseFillet: 0.4 },
+};
+const FLAGS = ['nut', 'ring', 'btn', 'blob', 'silhouette', 'melt', 'logo', 'usbRelief', 'logoMelt'];
+const SELECTS = ['ringSide', 'ledMode', 'h1', 'headRecess', 'btnMode', 'btnPrint', 'flexDir', 'surface', 'cavityStyle'];
+const VIEW_ONLY = new Set(['explode', 'opacity', 'clipX']);
+const P = { nut: true, ring: true, btn: true, blob: true, silhouette: true, melt: true, logo: true, usbRelief: false, logoMelt: true, surface: 'pillow', cavityStyle: 'hollow',
+            ringSide: 'top', ledMode: 'window', h1: 'dowel', headRecess: 'counterbore', btnMode: 'cap', btnPrint: 'inplace', flexDir: '+x' };
+const inputs = {};
+for (const [box, rows] of Object.entries(SLIDERS)) {
+  const host = document.getElementById(box);
+  for (const [key, label, min, max, step, def, unit, hint, pmin] of rows) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const printHint = pmin !== undefined ? `<span class="pmin">밤부 0.4 노즐 최소 ${pmin} ${unit}</span>` : '';
+    row.innerHTML = `<label><span>${label}</span><span class="v"></span></label>
+      <input type="range" min="${min}" max="${max}" step="${step}" value="${def}">
+      ${hint || printHint ? `<div class="hint">${hint}${hint && printHint ? ' · ' : ''}${printHint}</div>` : ''}`;
+    host.appendChild(row);
+    const input = row.querySelector('input'), out = row.querySelector('.v');
+    const show = () => {
+      P[key] = +input.value;
+      const low = pmin !== undefined && +input.value < pmin - 1e-9;
+      out.textContent = (low ? '⚠ ' : '') + (unit === 'M' ? 'M' + (+input.value)
+        : (+input.value).toFixed(step < 0.1 ? 2 : 1) + (unit ? ' ' + unit : ''));
+      out.classList.toggle('low', low);
+      row.classList.toggle('lowrow', low);
+    };
+    input.addEventListener('input', () => { show(); if (VIEW_ONLY.has(key)) applyView(); });
+    input.addEventListener('change', () => { show(); VIEW_ONLY.has(key) ? (applyView(), save()) : rebuild(); });
+    inputs[key] = { input, show };
+    show();
+  }
+}
+for (const id of FLAGS)
+  document.getElementById(id).addEventListener('change', e => { P[id] = e.target.checked; rebuild(); });
+for (const id of SELECTS)
+  document.getElementById(id).addEventListener('change', e => { P[id] = e.target.value; rebuild(); });
+function setValues(vals) {
+  for (const [k, v] of Object.entries(vals)) {
+    if (inputs[k]) { inputs[k].input.value = v; inputs[k].show(); }
+    else if (FLAGS.includes(k)) { P[k] = !!v; document.getElementById(k).checked = !!v; }
+    else if (SELECTS.includes(k)) { P[k] = v; document.getElementById(k).value = v; }
+  }
+}
+try {
+  const saved = JSON.parse(localStorage.getItem('as008-case-cad5') || 'null');
+  if (saved) {
+    // keep the user's own values, but apply the newer defaults once
+    if (!saved.rev || saved.rev < 6)
+      Object.assign(saved, { headRecess: 'counterbore', slotL: 22, nut: true, holeInset: 4.8 });
+    if (saved.rev === 7 && saved.plateOrganic === 6) saved.plateOrganic = 3;
+    if (!saved.rev || saved.rev < 9) Object.assign(saved, { melt: true, bottomRise: 1.2 });
+    if (!saved.rev || saved.rev < 10) Object.assign(saved, { flangeBot: 2.5, sideCut: 1.5 });
+    if (!saved.rev || saved.rev < 11) Object.assign(saved, { wall: 1.8, clear: 0.4, h1: 'dowel' });
+    if (!saved.rev || saved.rev < 12) Object.assign(saved, { frontWall: 1.6, usbRelief: true });
+    if (!saved.rev || saved.rev < 13) Object.assign(saved, { btnMode: 'cap', split: 0.8, cavityGrow: 0.6, cavityMerge: 1.5 });
+    if (!saved.rev || saved.rev < 14) Object.assign(saved, { flangeTop: 3.5, btnPrint: 'inplace' });
+    if (!saved.rev || saved.rev < 15) Object.assign(saved, { split: 1.2 });
+    if (!saved.rev || saved.rev < 16) Object.assign(saved, { cavityGrow: 1.4, flangeBot: 2.2, usbRelief: false });
+    if (!saved.rev || saved.rev < 17) Object.assign(saved, { reliefW: 11.0 });
+    if (!saved.rev || saved.rev < 18) Object.assign(saved, { flangeTop: 4.0 });
+    if (!saved.rev || saved.rev < 19) Object.assign(saved, { flangeBot: 1.6, frontWall: 2.0 });
+    if (!saved.rev || saved.rev < 20) Object.assign(saved, { cavityGrow: 1.6, boardGapZ: 0.5, gap: 3.0, cornerR: 1.6,
+                                                             topFillet: 0.8, baseFillet: 0.4, skin: 0.8, clear: 0.4 });
+    if (!saved.rev || saved.rev < 21) Object.assign(saved, { logoH: 1.0, logoMelt: true });
+    if (!saved.rev || saved.rev < 22) Object.assign(saved, { cavityStyle: 'hollow' });
+    setValues(saved);
+  }
+} catch (e) { /* ignore */ }
+document.querySelectorAll('[data-preset]').forEach(b => b.addEventListener('click', () => {
+  setValues(PRESETS[b.dataset.preset]); rebuild();
+}));
+
+// ---------- three.js scene ----------
+const view = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.localClippingEnabled = true;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+view.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d0d0d);
+const camera = new THREE.PerspectiveCamera(30, 1, 1, 2000);
+camera.up.set(0, 0, 1);
+scene.add(new THREE.HemisphereLight(0xfff4e8, 0x2a2622, 1.25));
+const keyLight = new THREE.DirectionalLight(0xffffff, 2.3); keyLight.position.set(-60, -80, 120); scene.add(keyLight);
+const rim = new THREE.DirectionalLight(0xffd9c4, 0.9); rim.position.set(80, 60, 40); scene.add(rim);
+const under = new THREE.DirectionalLight(0xfff1e6, 1.1); under.position.set(-40, -60, -120); scene.add(under);
+
+const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 26.25);
+const mats = {
+  top: new THREE.MeshStandardMaterial({ color: 0xd9cfc2, roughness: 0.78, side: THREE.DoubleSide }),
+  bottom: new THREE.MeshStandardMaterial({ color: 0xcbbfb0, roughness: 0.8, side: THREE.DoubleSide }),
+  button: new THREE.MeshStandardMaterial({ color: 0xe8e2d8, roughness: 0.6, side: THREE.DoubleSide }),
+};
+const boardMat = new THREE.MeshStandardMaterial({ color: 0xf0efe9, roughness: 0.6 });
+const partMat = new THREE.MeshStandardMaterial({ color: 0x3a3a3c, roughness: 0.5, metalness: 0.2 });
+const meshes = {};
+for (const k of Object.keys(mats)) { meshes[k] = new THREE.Mesh(new THREE.BufferGeometry(), mats[k]); scene.add(meshes[k]); }
+const pcb = new THREE.Group();
+scene.add(pcb);
+// corner screws and nuts (view only, from the build info)
+const steelMat = new THREE.MeshStandardMaterial({ color: 0x9a9da3, roughness: 0.4, metalness: 0.35 });
+const hwTop = new THREE.Group(), hwBot = new THREE.Group();
+scene.add(hwTop); scene.add(hwBot);
+let hwKey = '';
+function zCyl(r, h, z0, seg = 32) {      // cylinder along +Z from z0
+  const g = new THREE.CylinderGeometry(r, r, h, seg);
+  g.rotateX(Math.PI / 2); g.translate(0, 0, z0 + h / 2);
+  return g;
+}
+function buildHardware(hw) {
+  const key = JSON.stringify(hw);
+  if (!hw || key === hwKey) return;
+  hwKey = key;
+  for (const g of [hwTop, hwBot]) while (g.children.length) { const c = g.children.pop(); c.geometry.dispose(); }
+  for (const [x, y, z] of hw.screws) {
+    // socket head cap screw: head with a hex socket, plain shank
+    const head = new THREE.Shape();
+    head.absarc(0, 0, hw.head_d / 2, 0, Math.PI * 2);
+    const sock = new THREE.Path(), s = hw.d * 0.75 / Math.sqrt(3);
+    for (let i = 0; i < 6; i++) sock[i ? 'lineTo' : 'moveTo'](s * Math.cos(i * Math.PI / 3), s * Math.sin(i * Math.PI / 3));
+    sock.closePath(); head.holes.push(sock);
+    const hg = new THREE.ExtrudeGeometry(head, { depth: hw.head_h - 0.3, bevelEnabled: true, bevelThickness: 0.15,
+                                                bevelSize: 0.15, bevelSegments: 2, curveSegments: 32 });
+    hg.translate(0, 0, 0.15);
+    const hm = new THREE.Mesh(hg, steelMat); hm.position.set(x, y, z); hwTop.add(hm);
+    const sm = new THREE.Mesh(zCyl(hw.d / 2 * 0.98, hw.length, z - hw.length), steelMat);
+    sm.position.set(x, y, 0); hwTop.add(sm);
+  }
+  for (const [x, y, ztop] of hw.nuts) {
+    const nut = new THREE.Shape(), r = hw.flat / Math.sqrt(3);
+    for (let i = 0; i < 6; i++) nut[i ? 'lineTo' : 'moveTo'](r * Math.cos(i * Math.PI / 3 + Math.PI / 6), r * Math.sin(i * Math.PI / 3 + Math.PI / 6));
+    nut.closePath();
+    const hole = new THREE.Path(); hole.absarc(0, 0, hw.d / 2, 0, Math.PI * 2, true); nut.holes.push(hole);
+    const ng = new THREE.ExtrudeGeometry(nut, { depth: hw.nut_t, bevelEnabled: false, curveSegments: 24 });
+    const nm = new THREE.Mesh(ng, steelMat); nm.position.set(x, y, ztop - hw.nut_t); hwBot.add(nm);
+  }
+}
+
+const target = new THREE.Vector3(18.5, -12, 2);
+let az = -0.9, el = 0.75, dist = 175;
+function placeCamera() {
+  camera.position.set(target.x + dist * Math.cos(el) * Math.cos(az),
+                      target.y + dist * Math.cos(el) * Math.sin(az),
+                      target.z + dist * Math.sin(el));
+  camera.lookAt(target);
+}
+let drag = null;
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+renderer.domElement.addEventListener('pointerdown', e => {
+  drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
+  renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) {
+    const s = dist * 0.0012;
+    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+    target.addScaledVector(right, -dx * s).addScaledVector(up, dy * s);
+  } else {
+    az -= dx * 0.008;
+    el = Math.max(-1.5, Math.min(1.5, el + dy * 0.008));
+  }
+  placeCamera();
+});
+renderer.domElement.addEventListener('pointerup', () => { drag = null; });
+renderer.domElement.addEventListener('wheel', e => {
+  e.preventDefault();
+  dist = Math.max(20, Math.min(600, dist * Math.exp(e.deltaY * 0.001)));
+  placeCamera();
+}, { passive: false });
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+
+function readStl(buf) {
+  const dv = new DataView(buf);
+  const n = dv.getUint32(80, true);
+  const pos = new Float32Array(n * 9);
+  for (let i = 0; i < n; i++)
+    for (let v = 0; v < 9; v++) pos[i * 9 + v] = dv.getFloat32(84 + i * 50 + 12 + v * 4, true);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.computeVertexNormals();
+  return g;
+}
+
+// Welded mesh -> non-indexed geometry whose normals are smoothed only across
+// edges flatter than `angle` (fillets smooth, real creases stay sharp).
+function creased(pos, index, angle = 30) {
+  const nf = index.length / 3, nv = pos.length / 3;
+  const fn = new Float32Array(nf * 3), fu = new Float32Array(nf * 3);
+  for (let f = 0; f < nf; f++) {
+    const a = index[f * 3] * 3, b = index[f * 3 + 1] * 3, c = index[f * 3 + 2] * 3;
+    const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+    const vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+    const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+    const L = Math.hypot(x, y, z) || 1;
+    fn[f * 3] = x; fn[f * 3 + 1] = y; fn[f * 3 + 2] = z;
+    fu[f * 3] = x / L; fu[f * 3 + 1] = y / L; fu[f * 3 + 2] = z / L;
+  }
+  const start = new Uint32Array(nv + 1);
+  for (let i = 0; i < index.length; i++) start[index[i] + 1]++;
+  for (let v = 0; v < nv; v++) start[v + 1] += start[v];
+  const adj = new Uint32Array(index.length), fill = start.slice();
+  for (let i = 0; i < index.length; i++) adj[fill[index[i]]++] = (i / 3) | 0;
+  const cosA = Math.cos(angle * Math.PI / 180);
+  const P = new Float32Array(nf * 9), N = new Float32Array(nf * 9);
+  for (let f = 0; f < nf; f++)
+    for (let q = 0; q < 3; q++) {
+      const v = index[f * 3 + q];
+      let sx = 0, sy = 0, sz = 0;
+      for (let a = start[v]; a < start[v + 1]; a++) {
+        const g = adj[a];
+        if (fu[f * 3] * fu[g * 3] + fu[f * 3 + 1] * fu[g * 3 + 1] + fu[f * 3 + 2] * fu[g * 3 + 2] < cosA) continue;
+        sx += fn[g * 3]; sy += fn[g * 3 + 1]; sz += fn[g * 3 + 2];
+      }
+      const L = Math.hypot(sx, sy, sz) || 1, o = f * 9 + q * 3;
+      P[o] = pos[v * 3]; P[o + 1] = pos[v * 3 + 1]; P[o + 2] = pos[v * 3 + 2];
+      N[o] = sx / L; N[o + 1] = sy / L; N[o + 2] = sz / L;
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(P, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+  g.computeBoundingBox();
+  return g;
+}
+
+// ---------- CAD build via the local server ----------
+let running = false, pending = false, last = null;
+const busy = document.getElementById('busy');
+function buildParams() {
+  const out = {};
+  for (const k of Object.keys(P)) if (!VIEW_ONLY.has(k)) out[k] = P[k];
+  return out;
+}
+function rebuild() { save(); pending = true; pump(); }
+async function pump() {
+  if (running || !pending) return;
+  running = true; pending = false; busy.style.display = 'block';
+  try {
+    const res = await fetch('build', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                       body: JSON.stringify(buildParams()) });
+    const buf = await res.arrayBuffer();
+    if (!res.ok) throw new Error(JSON.parse(new TextDecoder().decode(buf)).error);
+    const dv = new DataView(buf);
+    const hl = dv.getUint32(0, true);
+    const info = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
+    let off = 4 + hl;
+    for (const p of info.parts) {
+      const pos = new Float32Array(buf, off, p.nv * 3); off += p.nv * 12;
+      const idx = new Uint32Array(buf, off, p.nt * 3); off += p.nt * 12;
+      if (!info.remeshed.includes(p.name) && meshes[p.name].userData.key === info.keys[p.name]) continue;
+      meshes[p.name].geometry.dispose();
+      meshes[p.name].geometry = creased(pos, idx);
+      meshes[p.name].userData.key = info.keys[p.name];
+    }
+    for (const k of Object.keys(meshes)) meshes[k].userData.ok = info.parts.some(p => p.name === k);
+    last = info;
+    buildHardware(info.hardware);
+    updateStats(); applyView(); showFiles();
+  } catch (e) {
+    document.getElementById('stats').textContent = '빌드 실패: ' + e.message;
+  }
+  running = false; busy.style.display = 'none';
+  pump();
+}
+function save() {
+  const vals = {};
+  for (const k of Object.keys(inputs)) vals[k] = P[k];
+  for (const k of FLAGS.concat(SELECTS)) vals[k] = P[k];
+  vals.rev = 22;
+  localStorage.setItem('as008-case-cad5', JSON.stringify(vals));
+  document.getElementById('params').value = JSON.stringify(vals);
+}
+function applyView() {
+  const clip = document.getElementById('clip').checked ? [clipPlane] : [];
+  for (const m of Object.values(mats)) {
+    m.opacity = P.opacity; m.transparent = P.opacity < 1; m.depthWrite = P.opacity >= 1;
+    m.clippingPlanes = clip;
+  }
+  for (const m of [boardMat, partMat, steelMat]) m.clippingPlanes = clip;
+  clipPlane.constant = P.clipX;
+  meshes.top.position.z = P.explode;
+  meshes.button.position.z = P.explode * 1.6;
+  pcb.position.z = P.explode * 0.45;           // the board rises halfway between the shells
+  hwTop.position.z = P.explode * 2.2;          // screws lift out above the top shell
+  hwBot.position.z = -P.explode * 0.6;         // nuts drop out below the bottom
+  hwTop.visible = hwBot.visible = document.getElementById('showHw').checked;
+  pcb.visible = document.getElementById('showPcb').checked;
+  meshes.top.visible = !!meshes.top.userData.ok && document.getElementById('showTop').checked;
+  meshes.bottom.visible = !!meshes.bottom.userData.ok && document.getElementById('showBottom').checked;
+  meshes.button.visible = !!meshes.button.userData.ok && document.getElementById('showButton').checked;
+}
+for (const id of ['clip', 'showPcb', 'showTop', 'showBottom', 'showButton', 'showHw'])
+  document.getElementById(id).addEventListener('change', applyView);
+function updateStats() {
+  const b = new THREE.Box3();
+  for (const k of ['top', 'bottom']) if (meshes[k].userData.ok) b.union(meshes[k].geometry.boundingBox);
+  const s = b.getSize(new THREE.Vector3());
+  const v = last.volumes, vol = (v.top + v.bottom + (v.button || 0)) / 1000;
+  const el = document.getElementById('stats');
+  el.textContent =
+    `외형  ${s.x.toFixed(1)} × ${s.y.toFixed(1)} × ${s.z.toFixed(1)} mm\n` +
+    `부피  ${vol.toFixed(1)} cm³  (PLA 100% ≈ ${(vol * 1.24).toFixed(0)} g)\n` +
+    `상판 ${(v.top / 1000).toFixed(1)} · 하판 ${(v.bottom / 1000).toFixed(1)}` +
+    (v.button ? ` · 버튼 ${(v.button / 1000).toFixed(2)}` : '') + ` cm³ · 패드 ${last.islands}개\n` +
+    `코너 나사 ${last.screw} ×4` + (P.nut ? ' + 너트 포켓' : ' + 너트') +
+    (last.dowel ? `\nH1 다웰 ${last.dowel}` : '') +
+    (last.flex ? `\n버튼 ${last.flex}` : '') + (last.front ? `\n${last.front}` : '');
+  if (last.warnings.length) {
+    const w = document.createElement('div');
+    w.id = 'warn';
+    w.textContent = last.warnings.map(x => '⚠ ' + x).join('\n');
+    el.appendChild(w);
+  }
+  document.getElementById('status').textContent =
+    `B-rep ${last.ms_cad} ms · 메시 ${last.ms - last.ms_cad} ms · 다시 만든 부분: ${last.rebuilt.join(', ') || '없음 (캐시)'}\n드래그: 회전 · 우클릭/Shift 드래그: 이동 · 휠: 확대`;
+}
+const LABEL = { top: '상판', bottom: '하판', button: '버튼' };
+function showFiles() {
+  const host = document.getElementById('files');
+  host.innerHTML = '';
+  for (const name of last.parts.map(p => p.name))
+    for (const kind of ['step', 'stl']) {
+      const b = document.createElement('button');
+      b.textContent = `${LABEL[name]} ${kind.toUpperCase()}`;
+      b.onclick = async () => {
+        b.disabled = true;
+        const files = await fetch('export', { method: 'POST' }).then(r => r.json());
+        b.disabled = false;
+        const a = document.createElement('a');
+        a.href = files[name][kind] + '?t=' + Date.now();
+        a.download = files[name][kind].split('/').pop();
+        a.click();
+      };
+      host.appendChild(b);
+    }
+}
+
+// ---------- whole-model export (assembled, ignores explode/clip/visibility) ----------
+function assembledParts() {
+  const saved = P.explode; P.explode = 0; applyView();
+  scene.updateMatrixWorld(true);
+  const groups = [
+    ['case_top', [meshes.top], mats.top],
+    ['case_bottom', [meshes.bottom], mats.bottom],
+    ['key_cap', [meshes.button], mats.button],
+    ['pcb_board', [pcb.children[0]], boardMat],
+    ['pcb_parts', [pcb.children[1]], partMat],
+    ['m2_screws', hwTop.children, steelMat],
+    ['m2_nuts', hwBot.children, steelMat],
+  ];
+  const out = [];
+  for (const [name, list, mat] of groups) {
+    const pos = [], nrm = [];
+    for (const m of list) {
+      if (!m || (m.userData.ok === false) || !m.geometry.attributes.position) continue;
+      if (m === meshes.top || m === meshes.bottom || m === meshes.button) if (!m.userData.ok) continue;
+      let g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      if (!g.attributes.normal) g.computeVertexNormals();
+      g.applyMatrix4(m.matrixWorld);
+      pos.push(g.attributes.position.array); nrm.push(g.attributes.normal.array);
+      g.dispose();
+    }
+    const n = pos.reduce((a, b) => a + b.length, 0);
+    if (!n) continue;
+    const P_ = new Float32Array(n), N_ = new Float32Array(n);
+    let o = 0;
+    for (let i = 0; i < pos.length; i++) { P_.set(pos[i], o); N_.set(nrm[i], o); o += pos[i].length; }
+    out.push({ name, pos: P_, nrm: N_, mat });
+  }
+  P.explode = saved; applyView();
+  return out;
+}
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+async function smoothParts() {
+  // render-quality case meshes from the server (fine tessellation, normals
+  // from the exact surface); PCBA and screws stay as in the viewer
+  const res = await fetch('smooth', { method: 'POST' });
+  const buf = await res.arrayBuffer();
+  if (!res.ok) throw new Error('smooth export failed');
+  const dv = new DataView(buf), hl = dv.getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
+  let off = 4 + hl;
+  const out = {};
+  for (const p of head.parts) {
+    const pos = new Float32Array(buf.slice(off, off + p.nv * 12)); off += p.nv * 12;
+    const nrm = new Float32Array(buf.slice(off, off + p.nv * 12)); off += p.nv * 12;
+    const idx = new Uint32Array(buf.slice(off, off + p.nt * 12)); off += p.nt * 12;
+    out[p.name] = { pos, nrm, idx };
+  }
+  const NAME = { top: 'case_top', bottom: 'case_bottom', button: 'key_cap' };
+  const parts = assembledParts();
+  for (const [k, v] of Object.entries(out)) {
+    const pt = parts.find(p => p.name === NAME[k]);
+    if (pt) Object.assign(pt, v);
+  }
+  return parts;
+}
+async function exportGlb() {
+  const parts = await smoothParts();
+  const bufs = [], views = [], accessors = [], meshesJ = [], nodes = [], materials = [];
+  let off = 0;
+  const addView = (arr) => {
+    bufs.push(arr); views.push({ buffer: 0, byteOffset: off, byteLength: arr.byteLength, target: 34962 });
+    off += arr.byteLength; return views.length - 1;
+  };
+  parts.forEach((p, i) => {
+    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    for (let k = 0; k < p.pos.length; k += 3)
+      for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], p.pos[k + a]); mx[a] = Math.max(mx[a], p.pos[k + a]); }
+    const cnt = p.pos.length / 3;
+    const a0 = accessors.length;
+    accessors.push({ bufferView: addView(p.pos), componentType: 5126, count: cnt, type: 'VEC3', min: mn, max: mx });
+    accessors.push({ bufferView: addView(p.nrm), componentType: 5126, count: cnt, type: 'VEC3' });
+    let ia = -1;
+    if (p.idx) {
+      ia = accessors.length;
+      const v = addView(p.idx); views[v].target = 34963;
+      accessors.push({ bufferView: v, componentType: 5125, count: p.idx.length, type: 'SCALAR' });
+    }
+    const c = p.mat.color;
+    materials.push({ name: p.name, pbrMetallicRoughness: {
+      baseColorFactor: [c.r, c.g, c.b, 1], metallicFactor: p.mat.metalness ?? 0, roughnessFactor: p.mat.roughness ?? 0.8 },
+      doubleSided: true });
+    const prim = { attributes: { POSITION: a0, NORMAL: a0 + 1 }, material: i };
+    if (ia >= 0) prim.indices = ia;
+    meshesJ.push({ name: p.name, primitives: [prim] });
+    nodes.push({ name: p.name, mesh: i });
+  });
+  // millimetres, Z up -> glTF metres, Y up
+  nodes.push({ name: 'LOVELACE_AS-008', children: parts.map((_, i) => i), scale: [0.001, 0.001, 0.001],
+               rotation: [-Math.SQRT1_2, 0, 0, Math.SQRT1_2] });
+  const json = { asset: { version: '2.0', generator: 'LOVELACE AS-008 case designer' }, scene: 0,
+                 scenes: [{ nodes: [nodes.length - 1] }], nodes, meshes: meshesJ, materials, accessors,
+                 bufferViews: views, buffers: [{ byteLength: off }] };
+  let jb = new TextEncoder().encode(JSON.stringify(json));
+  const jpad = (4 - jb.length % 4) % 4;
+  const jfull = new Uint8Array(jb.length + jpad); jfull.set(jb); jfull.fill(0x20, jb.length);
+  const total = 12 + 8 + jfull.length + 8 + off;
+  const head = new DataView(new ArrayBuffer(20));
+  head.setUint32(0, 0x46546C67, true); head.setUint32(4, 2, true); head.setUint32(8, total, true);
+  head.setUint32(12, jfull.length, true); head.setUint32(16, 0x4E4F534A, true);
+  const bh = new DataView(new ArrayBuffer(8));
+  bh.setUint32(0, off, true); bh.setUint32(4, 0x004E4942, true);
+  return new Blob([head, jfull, bh, ...bufs], { type: 'model/gltf-binary' });
+}
+async function exportStl() {
+  const parts = (await smoothParts()).map(p => {
+    if (!p.idx) return p;
+    const P = new Float32Array(p.idx.length * 3);
+    for (let k = 0; k < p.idx.length; k++) P.set(p.pos.subarray(p.idx[k] * 3, p.idx[k] * 3 + 3), k * 3);
+    return { name: p.name, pos: P };
+  });
+  const nt = parts.reduce((a, p) => a + p.pos.length / 9, 0);
+  const buf = new ArrayBuffer(84 + nt * 50), dv = new DataView(buf);
+  new TextEncoder().encodeInto('LOVELACE AS-008 assembly (mm)', new Uint8Array(buf, 0, 80));
+  dv.setUint32(80, nt, true);
+  let o = 84;
+  for (const p of parts)
+    for (let t = 0; t < p.pos.length; t += 9) {
+      const a = p.pos, ux = a[t + 3] - a[t], uy = a[t + 4] - a[t + 1], uz = a[t + 5] - a[t + 2];
+      const vx = a[t + 6] - a[t], vy = a[t + 7] - a[t + 1], vz = a[t + 8] - a[t + 2];
+      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const L = Math.hypot(nx, ny, nz) || 1;
+      dv.setFloat32(o, nx / L, true); dv.setFloat32(o + 4, ny / L, true); dv.setFloat32(o + 8, nz / L, true);
+      for (let k = 0; k < 9; k++) dv.setFloat32(o + 12 + k * 4, a[t + k], true);
+      o += 50;
+    }
+  return new Blob([buf], { type: 'model/stl' });
+}
+for (const [id, fn, name] of [['dlGlb', exportGlb, 'lovelace-as-008-assembly.glb'],
+                              ['dlStl', exportStl, 'lovelace-as-008-assembly.stl']]) {
+  const b = document.getElementById(id);
+  b.onclick = async () => {
+    const t = b.textContent; b.disabled = true; b.textContent = '만드는 중… (고품질 메시)';
+    try { download(await fn(), name); } catch (e) { alert(e.message); }
+    b.disabled = false; b.textContent = t;
+  };
+}
+document.getElementById('toStudio').onclick = async (e) => {
+  const b = e.currentTarget, t = b.textContent; b.disabled = true; b.textContent = '만드는 중… (고품질 메시)';
+  try {
+    const r = await fetch('studio-assembly', { method: 'POST', body: await exportGlb() });   // exportGlb is async (smooth meshes)
+    if (!r.ok) throw new Error((await r.json()).error);
+    window.open('studio/studio.html', 'lovelace-studio');
+  } catch (err) { alert('스튜디오로 보내지 못했습니다: ' + err.message); }
+  b.disabled = false; b.textContent = t;
+};
+window.__case_export = { assembledParts, exportGlb, exportStl };
+
+(async () => {
+  const [board, parts] = await Promise.all([
+    fetch('pcba-board.stl').then(r => r.arrayBuffer()),
+    fetch('pcba-parts.stl').then(r => r.arrayBuffer()),
+  ]);
+  pcb.add(new THREE.Mesh(readStl(board), boardMat), new THREE.Mesh(readStl(parts), partMat));
+  resize(); placeCamera(); applyView(); rebuild();
+  renderer.setAnimationLoop(() => renderer.render(scene, camera));
+})();
+window.__case = { P, meshes, pcb, THREE, camera, scene, renderer, get last() { return last; }, rebuild,
+  view(a, e, d, tx, ty, tz) { az = a; el = e; dist = d; if (tx !== undefined) target.set(tx, ty, tz); placeCamera(); } };
+</script>
+</body>
+</html>

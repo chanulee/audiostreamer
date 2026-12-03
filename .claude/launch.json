@@ -22,6 +22,25 @@
         "work"
       ],
       "port": 8878
+    },
+    {
+      "name": "as-008-case",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "exec hardware/lovelace-as-008/rendering/.venv/bin/python -u hardware/lovelace-as-008/case/case_server.py --port 8879"
+      ],
+      "port": 8879
+    },
+    {
+      "name": "as-008-studio",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "exec hardware/lovelace-as-008/rendering/.venv/bin/python -u hardware/lovelace-as-008/case/case_server.py --port 8881"
+      ],
+      "port": 8881,
+      "url": "http://localhost:8881"
     }
   ]
 }
