@@ -15,7 +15,7 @@ from pathlib import Path
 from OCP.BRep import BRep_Tool
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
-from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace,
+from OCP.BRepBuilderAPI import (BRepBuilderAPI_Copy, BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace,
                                 BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeVertex,
                                 BRepBuilderAPI_MakeWire, BRepBuilderAPI_Transform)
 from OCP.BRepCheck import BRepCheck_Analyzer
@@ -42,15 +42,18 @@ DEFAULTS = dict(
     wall=1.8, cornerR=3.0, organic=3.0, gap=3.5,
     blob=True, gridStep=0.8, silhouette=True, melt=True, bottomRise=1.2, silGrow=1.6, silR=3.0,
     logo=True, logoW=16.0, logoH=0.6, logoX=0.0, logoY=0.0, topFillet=1.6, baseFillet=1.2,
-    clear=0.4, split=0.0, skin=0.8,
-    flangeTop=4.0, flangeBot=2.5, margin=7.0, plateR=5.0, plateOrganic=3.0,
+    clear=0.4, split=1.2, skin=0.8,
+    flangeTop=4.0, flangeBot=1.6, margin=7.0, plateR=5.0, plateOrganic=3.0,
     plateEdge=0.6, seam=0.3, lip=1.0,
     screwD=2.0, holeInset=4.8, tabLift=5.0, sideCut=1.5, tabCorner=4.0, nut=True, headRecess="counterbore",
     ring=True, ringSide="top", tab=11.0, slotL=22.0, slotW=6.0, slotR=2.2,
     slotFillet=0.8, slotEdge=3.2,
-    btn=True, keyD=4.0, keyRise=0.6,
+    btn=True, btnMode="cap", btnPrint="inplace", keyD=4.0, keyRise=0.6,
+    flexDir="+x", flexL=10.0, flexW=6.0, flexT=1.2, flexSlot=0.8, flexTip=1.6,
     ledMode="window", ledSkin=0.6,
     usbW=9.6, usbH=3.9, auxD=6.0, openFillet=0.4,
+    frontWall=2.0, usbRelief=False, reliefW=11.0, reliefH=6.6,
+    cavityGrow=1.4, cavityMerge=1.5,
     h1="dowel", quality=1.0,
 )
 
@@ -513,11 +516,23 @@ def unify(shape):
     return u.Shape()
 
 
-def fuse(shapes):
+def unify_safe(shape):
+    """Merge coplanar faces without B-spline concatenation (the full merge
+    hangs on some terrace stacks); keep the shape as is if it throws."""
+    try:
+        u = ShapeUpgrade_UnifySameDomain(shape, True, True, False)
+        u.Build()
+        return u.Shape()
+    except Exception:
+        return shape
+
+
+def fuse(shapes, merge=True):
     shapes = [s for s in shapes if s is not None]
     if len(shapes) == 1:
         return shapes[0]
-    return unify(boolean(BRepAlgoAPI_Fuse, shapes[:1], shapes[1:]))
+    r = boolean(BRepAlgoAPI_Fuse, shapes[:1], shapes[1:])
+    return unify(r) if merge else r
 
 
 def cut(shape, tools, merge=True):
@@ -526,6 +541,62 @@ def cut(shape, tools, merge=True):
         return shape
     r = boolean(BRepAlgoAPI_Cut, [shape], tools)
     return unify(r) if merge else r
+
+
+def cut_robust(shape, tools, parts, warnings=None, label=""):
+    """Cut with the fused tool; if OpenCascade gives up on that (it can, on a
+    valid shape with many close faces), cut with the separate pieces, and as
+    a last resort one at a time."""
+    try:
+        return cut(shape, tools)
+    except RuntimeError:
+        pass
+    if parts is not tools:
+        try:
+            return cut(shape, parts)
+        except RuntimeError:
+            pass
+    for p_ in parts:
+        for d_ in (0.0, 0.003, -0.003, 0.007):
+            # a tool that lands within tolerance of an existing face can trip
+            # the boolean: nudge it by a few microns and try again
+            try:
+                shape = cut(shape, [moved(p_, d_, d_, d_) if d_ else p_], merge=False)
+                break
+            except RuntimeError:
+                continue
+        else:
+            if warnings is None:
+                raise RuntimeError("BRepAlgoAPI_Cut failed")
+            b_ = bbox(p_)
+            warnings.append(f"{label} 깎기 하나 실패, 생략 (x {b_[0]:.1f}–{b_[3]:.1f}, y {b_[1]:.1f}–{b_[4]:.1f}) — 값을 조금 바꿔 보세요")
+    return unify(shape)
+
+
+def flared_opening(cx, zbot, ztop, hw, rc, y_front, y_back, fr):
+    """Cutting tool for a front opening (rounded rect in the XZ plane, from
+    zbot to ztop, half width hw, corner radius rc, running in +Y from y_front
+    to y_back) whose mouth flares by a quarter circle of radius fr: the cut
+    leaves a rounded rim without a fillet operation (a fillet there fails
+    where the opening's sides run into the split-face seam fillet)."""
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
+    from OCP.BRepTools import BRepTools
+    zm, hh = (zbot + ztop) / 2, (ztop - zbot) / 2
+    def wire(d, y):
+        f_ = rotated_x(rrect_face(0, zm, hw + d, hh + d, min(rc + d, hw + d - 1e-3, hh + d - 1e-3)), 90)
+        return BRepTools.OuterWire_s(TopoDS.Face_s(moved(f_, cx, y, 0)))
+    core = moved(BRepPrimAPI_MakePrism(rotated_x(rrect_face(0, zm, hw, hh, min(rc, hw - 1e-3, hh - 1e-3)), 90),
+                                       gp_Vec(0, y_back - (y_front + fr - 0.01), 0)).Shape(), cx, y_front + fr - 0.01, 0)
+    if fr < 0.02:
+        return fuse([core, moved(core, 0, -(fr + 1.0), 0)])
+    ts = BRepOffsetAPI_ThruSections(True, True)
+    ts.AddWire(wire(fr, y_front - 0.5))
+    n = 10
+    for i in range(n + 1):
+        ph = (math.pi / 2) * i / n
+        ts.AddWire(wire(fr * (1 - math.sin(ph)), y_front + fr * (1 - math.cos(ph))))
+    ts.Build()
+    return fuse([ts.Shape(), core])
 
 
 def common(shape, tool):
@@ -571,6 +642,10 @@ def offset(face, d):
     if not mo.IsDone():
         raise RuntimeError("2D offset failed")
     return faces_from_wires(items(mo.Shape(), TopAbs_WIRE))
+
+
+def common_area(a, b):
+    return sum(area(f) for f in items(common(a, b), TopAbs_FACE))
 
 
 def union2d(faces):
@@ -704,6 +779,36 @@ def vertical_concave(region, z0, z1, d=0.05):
     return select
 
 
+def mesh_closed(shape, quality=1.0):
+    """True if the shape tessellates (at viewer/STL settings) without open
+    edges. A rim fillet on the B-spline top can be a valid B-rep yet mesh
+    with a slit at some control-point spacings; those get rebuilt."""
+    import os
+    import tempfile
+    import numpy as np
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.StlAPI import StlAPI_Writer
+    s2 = BRepBuilderAPI_Copy(shape).Shape()
+    BRepMesh_IncrementalMesh(s2, 0.03 / quality, False, 0.25 / quality, True)
+    fd, tmp = tempfile.mkstemp(suffix=".stl")
+    os.close(fd)
+    try:
+        w = StlAPI_Writer()
+        w.ASCIIMode = False
+        w.Write(s2, tmp)
+        raw = np.fromfile(tmp, dtype=np.uint8)
+    finally:
+        os.unlink(tmp)
+    n = int(raw[80:84].view(np.uint32)[0])
+    tri = raw[84:84 + n * 50].reshape(n, 50)[:, 12:48].copy().view(np.float32).reshape(-1, 3)
+    _, inv = np.unique(np.round(tri, 5), axis=0, return_inverse=True)
+    idx = inv.reshape(-1, 3)
+    idx = idx[(idx[:, 0] != idx[:, 1]) & (idx[:, 1] != idx[:, 2]) & (idx[:, 0] != idx[:, 2])]
+    e = np.sort(np.concatenate([idx[:, [0, 1]], idx[:, [1, 2]], idx[:, [2, 0]]]), axis=1)
+    _, cnt = np.unique(e, axis=0, return_counts=True)
+    return bool((cnt == 2).all())
+
+
 def fillet(shape, groups, warnings, label):
     """groups: [(name, radius, predicate)]. Tries all at once, then one group at
     a time with shrinking radii; records any group it had to shrink or skip."""
@@ -757,10 +862,12 @@ _CACHE_MAX = 24
 VIEW_ONLY = {"quality"}
 BOTTOM_ONLY = {"flangeBot", "silhouette", "melt", "bottomRise", "silGrow", "silR", "logo", "logoW", "logoH",
                "logoX", "logoY", "nut"}
-TOP_ONLY = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "ledMode", "ledSkin", "gridStep", "keyRise"}
+FLEX = {"flexDir", "flexL", "flexW", "flexT", "flexSlot", "flexTip"}
+TOP_ONLY = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "ledMode", "ledSkin", "gridStep", "keyRise",
+            "btnMode", "btnPrint", "cavityGrow", "cavityMerge"} | FLEX
 # top parameters applied after the base stage (openings, holes, slot, rim fillets)
 TOP_FINAL = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "screwD", "holeInset", "slotL", "slotW",
-             "slotR", "slotFillet", "slotEdge", "keyRise"}
+             "slotR", "slotFillet", "slotEdge", "keyRise"} | FLEX
 
 
 def _key(P, exclude, tag):
@@ -791,29 +898,60 @@ def build(P, D):
     bx0, by0, bx1, by1 = D["board"]
     parts = {p["ref"]: p["box"] for p in D["parts"]}
     c, t, split = P["clear"], P["wall"], P["split"]
-    plateTop, plateBot = split + P["flangeTop"], split - P["flangeBot"]
+    # the board's front edge is its USB face: it sits right against the front
+    # wall (0.1 mm), so the wall in front of it stays thick and the board
+    # pocket's floor does not show through the USB opening
+    cf = min(c, 0.1)
+    # plate top and bottom are measured from the board bottom (z = 0), not from
+    # the split: raising the split (board recess in the bottom shell) moves
+    # only the joint line, the outside and the pads stay where they were
+    plateTop = max(P["flangeTop"], split + 1.0)
+    plateBot = min(-P["flangeBot"], split - 1.0)
     if T + c + 0.6 > plateTop:
         plateTop = T + c + 0.6
-        warnings.append(f"상판 플랜지가 보드를 덮도록 {plateTop - split:.1f} mm로 올림")
+        warnings.append(f"판 윗면을 보드를 덮도록 {plateTop:.1f} mm로 올림")
     j1, j2, sw, led = parts["J1"], parts["J2"], parts["SW1"], parts["D4"]
     lip = P["lip"]
     usbFace, auxFace = j1[1], j2[1]
-    usbFront, auxFront = usbFace - lip, auxFace - lip
+    # the plate front sits `lip` in front of the USB face, or further out if
+    # that leaves less than `frontWall` between it and the board pocket (a
+    # thinner skirt prints as a single loose line). The USB-C opening is one
+    # stadium the size of a cable overmold, straight through to the
+    # connector face, like the AUX hole (no inner lip)
+    usbLip = usbFace - lip
+    usbFront = min(usbLip, by0 - cf - P["frontWall"])
+    auxFront = min(auxFace - lip, usbFront)
     frontY = usbFront
+    relief = True                 # J1 pad spans the stadium (flat roof over it)
     swx, swy, swTop = (sw[0] + sw[3]) / 2, (sw[1] + sw[4]) / 2, sw[5]
+    cap = P["btn"] and P["btnMode"] == "cap"      # separate captive key cap
+    flex = P["btn"] and P["btnMode"] == "flex"    # cantilever cut into the shell
     keyD, travel = P["keyD"], 0.5
     flangeD = keyD + 2.4
-    cbD = flangeD + 0.5
+    # printed in place: the cap is modelled in its seat with print gaps and
+    # held by two thin ties that break on the first press
+    inplace = P["btn"] and P["btnMode"] == "cap" and P["btnPrint"] == "inplace"
+    cbD = flangeD + (1.2 if inplace else 0.5)
+    key_gap = 0.8 if inplace else 0.3
     cbTop = swTop + 0.1 + 0.8 + travel
 
     # ---- islands
     members = []
     for ref, b in parts.items():
         x0, y0, x1, y1, top = b[0], b[1], b[3], b[4], b[5]
-        if ref == "SW1" and P["btn"]:
-            half = max((x1 - x0) / 2, (y1 - y0) / 2, cbD / 2 + 0.8 - t)
+        if ref == "SW1" and cap:
+            half = max((x1 - x0) / 2, (y1 - y0) / 2, cbD / 2 + 0.3)   # flat roof over the whole seat
             x0, x1, y0, y1 = swx - half, swx + half, swy - half, swy + half
             top = max(top, cbTop + 1.2 - c - t)
+        if ref == "J1" and relief:
+            # the pad's flat top spans the plug relief, so the relief's upper
+            # corners stay under a full roof instead of breaking the flank
+            ucx, rw0 = (b[0] + b[3]) / 2, P["reliefW"] / 2
+            x0, x1 = min(x0, ucx - rw0), max(x1, ucx + rw0)
+            # and stands tall enough that the opening's rim fillet and the
+            # pad's front edge fillet both fit in the roof above the opening
+            uz_top = (b[2] + b[5]) / 2 + P["reliefH"] / 2
+            top = max(top, uz_top + P["plateEdge"] + P["openFillet"] + 0.25 - c - t)
         if top + c + P["skin"] <= plateTop:
             continue
         clip = usbFront if ref == "J1" else auxFront if ref == "J2" else frontY
@@ -823,7 +961,9 @@ def build(P, D):
     for m in members:
         x0, y0, x1, y1 = m["box"]
         hx, hy = (x1 - x0) / 2 + t, (y1 - y0) / 2 + t
-        if (y0 + y1) / 2 - hy < m["clip"]:
+        # front parts: the pad reaches (or nearly reaches) the front face
+        m["front"] = (y0 + y1) / 2 - hy < m["clip"] + 1.2
+        if m["front"]:
             # front parts: square corners at the front (sides meet the face at
             # 90 degrees), running 0.5 mm past it; clipped to the plate later
             yb = m["clip"] - 0.5 - R
@@ -984,7 +1124,11 @@ def build(P, D):
             dxp = np.maximum(np.maximum(bx0_ - rim[:, 0], rim[:, 0] - bx1_), 0)
             dyp = np.maximum(np.maximum(by0_ - rim[:, 1], rim[:, 1] - by1_), 0)
             keep &= np.hypot(dxp, dyp) > t + c + band_end + 0.3
-        blob_boxes = [(*m["box"][:2], plateTop - 3.0, *m["box"][2:], m["top"] + c) for m in members]
+        # front parts run well past the face, so their top stays full height
+        # right to the front edge (the box's rounded edge falls outside the
+        # plate): the lip and the plug relief keep a full roof
+        blob_boxes = [(m["box"][0], min(m["box"][1], m["clip"] - t - 1.5) if m["front"] else m["box"][1],
+                       plateTop - 3.0, *m["box"][2:], m["top"] + c) for m in members]
         make_hf = lambda gs: blob_heightfield(blob_boxes, plateTop, t + 0.1, k, bbox(plate_face), gs,
                                               flat_edge=rim[keep], band=(P["plateEdge"] + 0.3, 1.6))
         hf = make_hf(P["gridStep"])
@@ -1042,7 +1186,7 @@ def build(P, D):
                         mf.Add(r_, e)
                 try:
                     mf.Build()
-                    if mf.IsDone() and BRepCheck_Analyzer(mf.Shape()).IsValid():
+                    if mf.IsDone() and BRepCheck_Analyzer(mf.Shape()).IsValid() and mesh_closed(mf.Shape()):
                         return mf.Shape()
                 except Exception:
                     pass
@@ -1192,14 +1336,74 @@ def build(P, D):
                 bottom = fuse([bottom] + logo)
 
     # ---- pockets: board + every part, with clearance; connectors stop at their face
-    pockets = [box(bx0 - c, by0 - c, 0, bx1 + c, by1 + c, T + c)]
+    pockets = [box(bx0 - c, by0 - cf, 0, bx1 + c, by1 + c, T + c)]
+    # parts under a pad keep a pocket that follows them (the pad surface is
+    # shaped around them); small parts under the flat plate get coarse,
+    # merged steps instead: footprints grown by `cavityGrow`, ceilings rounded
+    # up to 0.4 mm steps (two 0.2 mm layers), nearby ones bridged by closing.
+    # Nothing collides, and the inside prints as a few flat terraces.
+    padded = {m["ref"] for m in members}
+    tiers, tall, top_only = [], [], []
+    if split < 0.05:
+        # board pocket floor flush with the top shell's split face: run the
+        # top's copy of it below the split (coplanar faces trip the boolean)
+        top_only.append(box(bx0 - c, by0 - cf, split - 0.5, bx1 + c, by1 + c, 0.01))
+    g_, step_ = c + P["cavityGrow"], 0.4
+    cap_z = plateTop - P["skin"]
     for ref, b in parts.items():
-        y0 = b[1] - c
+        y0 = max(b[1] - c, by0 - cf) if b[1] >= by0 - 0.01 else b[1] - c
         if ref == "J1":
             y0 = usbFace
         elif ref == "J2":
             y0 = auxFace
-        pockets.append(box(b[0] - c, y0, b[2] - c, b[3] + c, b[4] + c, b[5] + c))
+        if ref in padded or ref in ("J1", "J2") or b[2] < T - 0.1 or P["cavityMerge"] <= 0 and P["cavityGrow"] <= 0:
+            z0_ = b[2] - c
+            if -0.01 < z0_ - split < 1.0:
+                # a part hanging past the board (module antenna) would leave a
+                # thin shelf of top shell under it: open that down to the split
+                top_only.append(box(b[0] - c, y0, split - 0.5, b[3] + c, b[4] + c, z0_ + 0.01))
+            # ceilings snapped up to 0.05 mm: parts 0.01 mm apart in height
+            # would leave sliver steps that break the boolean
+            zc_ = math.ceil((b[5] + c) / 0.05 - 1e-6) * 0.05
+            pockets.append(box(b[0] - c, y0, z0_, b[3] + c, b[4] + c, zc_))
+            if b[2] >= T - 0.1 or ref in ("J1", "J2"):
+                tall.append((zc_, rect_face(b[0] - c, max(y0, by0 - cf), b[3] + c, b[4] + c)))
+            continue
+        lvl = max(min(math.ceil((b[5] + c - split) / step_ - 1e-6) * step_ + split, cap_z), b[5] + c)
+        x0_, y0_ = max(b[0] - g_, bx0 - c), max(b[1] - g_, by0 - cf)
+        x1_, y1_ = min(b[3] + g_, bx1 + c), min(b[4] + g_, by1 + c)
+        tiers.append((lvl, rect_face(x0_, y0_, x1_, y1_)))
+    if cap:
+        # merge steps with the key seat too. The circle is 0.05 smaller than
+        # the seat itself: the closings turn it into offset curves, and an
+        # arc lying on the seat's own wall blows up the boolean's tolerances
+        tall.append((cbTop, circle_face(swx, swy, cbD / 2 - 0.05)))
+    levels = sorted({round(l_, 3) for l_, _ in tiers}, reverse=True)
+    for L_ in levels:
+        # taller pockets join in, so the closing also bridges the thin fins
+        # that would otherwise stand between a step and a part's own pocket
+        fs_ = [f_ for l_, f_ in tiers + tall if l_ >= L_ - 1e-6]
+        board_ = rect_face(bx0 - c, by0 - cf, bx1 + c, by1 + c)
+        for f_ in closing(fs_, P["cavityMerge"]):
+            for g2 in items(common(f_, board_), TopAbs_FACE):
+                pockets.append(extrude(g2, T - 0.01, L_))
+    if cap and P["cavityMerge"] > 0:
+        # the key cap seat is wide; where a taller pocket stands close to it,
+        # join the two instead of leaving a thin wall between them
+        seat_ = circle_face(swx, swy, cbD / 2 - 0.05)
+        for L_, f_ in tall:
+            gap_ = BRepExtrema_DistShapeShape(seat_, f_).Value()
+            if gap_ >= 2 * P["cavityMerge"] or common_area(seat_, f_) > 0.9 * area(f_):
+                continue                      # far away, or the switch's own pocket
+            if L_ >= cbTop:
+                top_z = cbTop
+            elif gap_ < 0.6:
+                top_z = L_                    # a lower pocket grazing the seat
+            else:
+                continue
+            for g2 in closing([seat_, f_], P["cavityMerge"]):
+                for g3 in items(common(g2, rect_face(bx0 - c, by0 - cf, bx1 + c, by1 + c)), TopAbs_FACE):
+                    pockets.append(extrude(g3, T - 0.01, top_z))
     def surface_over(x, y):
         if hf is not None:
             return hf["at"](x, y)
@@ -1211,28 +1415,34 @@ def build(P, D):
     if P["ledMode"] == "window":
         zt = surface_over(ledx, ledy) - P["ledSkin"]
         if zt > led[5] + c:
-            pockets.append(extrude(rrect_face(ledx, ledy, 2.4, 0.9, 0.9), T, zt))
-    if P["btn"]:
-        pockets.append(zcyl(swx, swy, cbD / 2, swTop - 0.01, cbTop))
+            pockets.append(extrude(rrect_face(ledx, ledy, 1.4, 0.9, 0.9), T, zt))
+    if cap:
+        pockets.append(zcyl(swx, swy, cbD / 2, T - 0.01, cbTop))   # down to the board: no thin shelf
     h1 = next((h for h in D["holes"] if h["ref"] == "H1"), None)
     if need_base or need_bot:
-        pocket = fuse(pockets)
+        # no face merging on the cavity tool: UnifySameDomain hangs or
+        # throws on some of these terrace stacks, and the tool only gets cut
+        pocket = fuse(pockets, merge=False)
         if P["h1"] in ("pin", "dowel") and h1:
             # press post: the top shell bears on the board around H1
-            pocket = cut(pocket, [zcyl(h1["x"], h1["y"], 2.2, T - 0.01, T + c + 0.01)])
+            pocket = cut(pocket, [zcyl(h1["x"], h1["y"], 2.2, T - 0.01, plateTop)], merge=False)
+        pocket = unify_safe(pocket)
     # H1 dowel: a loose 1.75 mm filament piece in blind holes in both shells,
     # so both shells keep a completely flat face for the print bed
     dowel_r = 0.95                                   # Ø1.9 for Ø1.75 filament
-    dowel_bot = -min(1.8, P["flangeBot"] - split - 0.7)   # blind hole depth into the floor
+    dowel_bot = max(-1.8, plateBot + 0.7)              # blind hole into the floor, 0.7 left
     dowel_top = None
     if P["h1"] == "dowel" and h1:
         dowel_top = min(T + c + 1.6, surface_over(h1["x"], h1["y"]) - 0.8)
+        # off the 0.05 grid the pocket ceilings snap to (coplanar faces fail)
+        dowel_top = math.floor((dowel_top - 0.025) / 0.05) * 0.05 + 0.025
     if need_base:
-        top = cut(top, [pocket])
+        top = cut_robust(top, [pocket] + top_only, pockets + top_only)
         if P["h1"] == "pin" and h1:
             top = cut(top, [zcyl(h1["x"], h1["y"], 1.15, T - 0.02, T + 0.6)])
         if dowel_top is not None:
-            top = cut(top, [zcyl(h1["x"], h1["y"], dowel_r, T - 0.02, dowel_top)])
+            top = cut_robust(top, [zcyl(h1["x"], h1["y"], dowel_r, T - 0.02, dowel_top)],
+                             [zcyl(h1["x"], h1["y"], dowel_r, T - 0.02, dowel_top)], warn_base, "다월 구멍")
         cache_put(k_base, (top, warn_base))
     elif need_top:
         top, wb_ = _CACHE[k_base]
@@ -1240,7 +1450,7 @@ def build(P, D):
     if need_bot:
         # only pockets that reach below the split plane touch the bottom shell
         if bbox(pocket)[2] < split - 1e-4:
-            bottom = cut(bottom, [pocket])
+            bottom = cut_robust(bottom, [pocket], [p_ for p_ in pockets if bbox(p_)[2] < split - 1e-4])
         if P["h1"] == "pin" and h1:
             bottom = fuse([bottom, zcyl(h1["x"], h1["y"], 0.95, -0.05, T + 0.4)])
         if dowel_top is not None:
@@ -1249,15 +1459,67 @@ def build(P, D):
     # ---- openings and holes
     usbx, usbz = (j1[0] + j1[3]) / 2, (j1[2] + j1[5]) / 2
     auxx, auxz = (j2[0] + j2[3]) / 2, (j2[2] + j2[5]) / 2
-    uw, uh = P["usbW"] / 2, P["usbH"] / 2
-    usb_tool = BRepPrimAPI_MakePrism(rotated_x(rrect_face(0, 0, uw, uh, uh), 90),
-                                     gp_Vec(0, lip + 1.02, 0)).Shape()
-    usb_tool = moved(usb_tool, usbx, usbFront - 1, usbz)
-    aux_tool = ycyl(auxx, auxz, P["auxD"] / 2, auxFront - 1, auxFace + 0.02)
+    rw, rh = P["reliefW"] / 2, P["reliefH"] / 2
+    ra = P["auxD"] / 2
+    # both openings: straight sides down to the split when their lower edge
+    # is near it (the bottom shell closes the U), rounded mouth built into
+    # the tool. The mouth radius is limited by the roof left above it.
+    def mouth(cx, ztop, hw, front_y):
+        gaps = [(surface_over(cx + hw * q / 8.5, front_y) if blob else plateTop) - ztop for q in range(-8, 9)]
+        return max(min(P["openFillet"], min(gaps) - P["plateEdge"] - 0.2), 0.0)
+    usb_open = usbz > split + 0.5 and (usbz - rh) - split < 1.2
+    usb_fr = mouth(usbx, usbz + rh, rw - rh, usbFront)
+    # (U: the rounded bottom corners of the tool sit wholly below the split)
+    usb_tool = flared_opening(usbx, split - rh - 1.0 if usb_open else usbz - rh, usbz + rh, rw, rh,
+                              usbFront, usbFace + 0.02, usb_fr)
+    aux_open = auxz > split + 0.5 and (auxz - ra) - split < 1.2
+    aux_fr = mouth(auxx, auxz + ra, 0.3, auxFront)
+    if aux_open:
+        aux_tool = flared_opening(auxx, split - ra - 1.0, auxz + ra, ra, ra, auxFront, auxFace + 0.02, aux_fr)
+    else:
+        aux_tool = ycyl(auxx, auxz, ra, auxFront - 1, auxFace + 0.02)
+    if usb_fr < P["openFillet"] - 0.02:
+        warnings.append(f"USB-C 개구 둥근 테두리 {P['openFillet']:.2f}→{usb_fr:.2f} mm (위 지붕이 얇음)")
     key_top = surface_over(swx, swy)
     cuts_top, cuts_bot = [usb_tool, aux_tool], []
-    if P["btn"]:
-        cuts_top.append(zcyl(swx, swy, (keyD + 0.3) / 2, cbTop - 0.05, key_top + 1))
+    usb_low = split - (usbz - rh)          # overmold height below the split
+    if usb_low > 0.05 and P["usbRelief"]:
+        # optional: the same stadium through the bottom shell's front wall,
+        # so even a full-size overmold reaches the connector face
+        cuts_bot.append(common(usb_tool, box(-1e3, -1e3, -1e3, 1e3, by0 - cf + 0.02, 1e3)))
+    if cap:
+        cuts_top.append(zcyl(swx, swy, (keyD + key_gap) / 2, cbTop - 0.05, key_top + 1))
+    flex_info = None
+    if flex:
+        # cantilever key: a U slot through the shell leaves a tongue fixed at
+        # one end; it is thinned from inside to `flexT` and a nub under its
+        # tip rests 0.2 mm above the switch
+        ux_, uy_ = {"+x": (1, 0), "-x": (-1, 0), "+y": (0, 1), "-y": (0, -1)}[P["flexDir"]]
+        fl, fw, fs, ftip = P["flexL"], P["flexW"] / 2, P["flexSlot"], P["flexTip"]
+        rc_ = min(1.5, fw - 0.1)
+        def along_rect(a0, a1, half, r):
+            ca, ha = (a0 + a1) / 2, (a1 - a0) / 2
+            return rrect_face(swx + ux_ * ca, swy + uy_ * ca, ha if ux_ else half, half if ux_ else ha, r)
+        def along_pt(a, b):
+            return (swx + ux_ * a - uy_ * b, swy + uy_ * a + ux_ * b)
+        root = fl - ftip
+        keep = along_rect(-ftip - fs - 1, root, fw + fs + 1, 0.01)      # stop the slot at the root
+        ring_ = cut(along_rect(-ftip - fs, root + 6, fw + fs, rc_ + fs),
+                    [along_rect(-ftip, root + 6, fw, rc_)])
+        ring_ = items(common(ring_, keep), TopAbs_FACE)
+        ends = [circle_face(*along_pt(root, sgn * (fw + fs / 2)), fs * 0.75) for sgn in (-1, 1)]
+        slot_face = union2d(ring_ + ends)
+        zs_ = [surface_over(*along_pt(-ftip + (root + ftip) * i / 10, fw * (j - 2) / 2))
+               for i in range(11) for j in range(5)]
+        z_th = min(zs_) - P["flexT"]
+        for f_ in slot_face:
+            cuts_top.append(extrude(f_, T + 0.1, max(zs_) + 2))
+        if z_th > T + c + 0.05:
+            cuts_top.append(extrude(along_rect(-ftip, root, fw, rc_), T + c - 0.01, z_th))
+        nub = zcyl(swx, swy, 1.1, swTop + 0.2, surface_over(swx, swy) - 0.4)
+        delta = 0.2 + 0.25                       # nub gap + switch travel
+        strain = 3 * max(P["flexT"], min(zs_) - max(z_th, T + c)) * delta / (2 * root ** 2)
+        flex_info = dict(face=slot_face, nub=nub, strain=strain, zs=zs_)
     if P["ledMode"] == "hole":
         cuts_top.append(zcyl(ledx, ledy, 0.7, T, surface_over(ledx, ledy) + 1))
     # ring slot
@@ -1276,17 +1538,20 @@ def build(P, D):
     # corner screws
     nut_flat = {2.0: 4.0, 2.5: 5.0, 3.0: 5.5}.get(sd, sd * 1.8) + 0.3
     nut_t = {2.0: 1.6, 2.5: 2.0, 3.0: 2.4}.get(sd, sd * 0.8) + 0.2
+    nut_phys = nut_t - 0.2
+    # recesses go half the plate thickness on each shell: the head stands
+    # proud of the top and the nut may stand a little proud of the bottom
+    nut_depth = min(nut_t, 0.5 * (split - plateBot))
     recess = P["headRecess"]
     cb_r = head_d / 2 + 0.25                      # counterbore radius
-    cb_depth = head_h + 0.2 if recess == "counterbore" else 0.0
+    cb_depth = min(head_h + 0.2, 0.5 * (plateTop - split)) if recess == "counterbore" else 0.0
     total = plateTop - plateBot
     lengths = (3, 4, 5, 6, 8, 10, 12, 14, 16, 20)
     if P["nut"]:
-        # nut in its pocket: shortest standard screw that still runs through
-        # the nut, then seat the head so its tip ends flush with the bottom
-        std = next((v for v in lengths if v >= total - cb_depth - 0.3), lengths[-1])
-        if recess == "counterbore":
-            cb_depth = min(cb_depth, max(total - std, head_h))
+        # shortest standard screw whose tip runs at least 3/4 of the way
+        # through the nut (the nut sits against its pocket's ceiling)
+        need = total - cb_depth - nut_depth + 0.75 * nut_phys
+        std = next((v for v in lengths if v >= need - 1e-6), lengths[-1])
     else:
         std = next((v for v in lengths if v >= total - cb_depth + nut_t + 0.5), lengths[-1])
     ck_depth = (head_d - sd) / 2 + 0.1 if recess == "countersink" else 0.0   # 90 degree cone
@@ -1306,11 +1571,13 @@ def build(P, D):
                                         r0, r0 + ck_depth + 1.0, ck_depth + 1.0).Shape()
             cuts_top.append(cone)
         if P["nut"]:
-            cuts_bot.append(extrude(hex_face(x, y, nut_flat), plateBot - 1, plateBot + nut_t))
+            cuts_bot.append(extrude(hex_face(x, y, nut_flat), plateBot - 1, plateBot + nut_depth))
     if need_top:
-        top = cut(top, cuts_top)
+        top = cut_robust(top, cuts_top, cuts_top, warn_top, "상판")
+        if flex_info:
+            top = fuse([top, flex_info["nub"]])
     if need_bot:
-        bottom = cut(bottom, cuts_bot)
+        bottom = cut_robust(bottom, cuts_bot, cuts_bot, warn_bot, "하판")
 
     # ---- soften every cut edge on the outside
     of = P["openFillet"]
@@ -1324,24 +1591,31 @@ def build(P, D):
             dx = half_w * q / 8.5
             zr = surface_over(cx + dx, front_y) if blob else plateTop
             gaps.append(zr - top_of(dx))
-        return max((min(gaps) - P["plateEdge"] - 0.2) * 0.6, 0.0)
-    usb_top = lambda dx: usbz + (uh if abs(dx) <= uw - uh else math.sqrt(max(uh * uh - (abs(dx) - (uw - uh)) ** 2, 0)))
-    ra = P["auxD"] / 2
+        return max(min(gaps) - P["plateEdge"] - 0.2, 0.0)
     aux_top = lambda dx: auxz + math.sqrt(max(ra * ra - dx * dx, 0))
-    r_usb = min(of, lip * 0.8, rim_room(usbx, uw, usb_top, usbFront))
-    r_aux = min(of, lip * 0.8, rim_room(auxx, ra, aux_top, auxFront))
-    tg = [("USB 개구", r_usb,
-           both(lambda x0, y0, z0, x1, y1, z1, e: abs(y0 - usbFront) < 2e-3 and abs(y1 - usbFront) < 2e-3,
-                lambda x0, y0, z0, x1, y1, z1, e: abs((x0 + x1) / 2 - usbx) < uw + 0.05 and z0 > usbz - uh - 0.05 and z1 < usbz + uh + 0.05)),
-          ("AUX 개구", r_aux,
+    r_aux = 0.0 if aux_open else min(of, lip * 0.8, rim_room(auxx, ra, aux_top, auxFront))
+    tg = [("AUX 개구", r_aux,
            both(lambda x0, y0, z0, x1, y1, z1, e: abs(y0 - auxFront) < 2e-3 and abs(y1 - auxFront) < 2e-3,
-                lambda x0, y0, z0, x1, y1, z1, e: math.hypot((x0 + x1) / 2 - auxx, (z0 + z1) / 2 - auxz) < P["auxD"] / 2 + 0.05))]
-    if P["btn"]:
-        kr = (keyD + 0.3) / 2
+                lambda x0, y0, z0, x1, y1, z1, e: math.hypot((x0 + x1) / 2 - auxx, (z0 + z1) / 2 - auxz) < ra + 0.05))]
+    bg = []
+    if usb_low > 0.05 and P["usbRelief"]:
+        bg.append(("USB 개구", min(of, 0.3),
+                   both(lambda x0, y0, z0, x1, y1, z1, e: abs(y0 - usbFront) < 2e-3 and abs(y1 - usbFront) < 2e-3,
+                        lambda x0, y0, z0, x1, y1, z1, e: abs((x0 + x1) / 2 - usbx) < rw + 0.05 and z1 < split + 0.01)))
+    if flex_info:
+        fb = [bbox(f_) for f_ in flex_info["face"]]
+        fx0_, fy0_ = min(b[0] for b in fb), min(b[1] for b in fb)
+        fx1_, fy1_ = max(b[3] for b in fb), max(b[4] for b in fb)
+        def on_flex_top(x0, y0, z0, x1, y1, z1, e):
+            mx, my, mz = (x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2
+            return (fx0_ - 0.05 < mx < fx1_ + 0.05 and fy0_ - 0.05 < my < fy1_ + 0.05
+                    and abs(mz - surface_over(mx, my)) < 0.35)
+        tg.append(("버튼 홈", min(0.3, P["flexSlot"] * 0.4), on_flex_top))
+    if cap:
+        kr = (keyD + key_gap) / 2
         tg.append(("버튼 구멍", min(of, 0.3), both(near_top(cbTop + 0.3), within(swx - kr, swy - kr, swx + kr, swy + kr))))
     if P["ledMode"] == "hole":
         tg.append(("LED 구멍", 0.3, both(near_top(surface_over(ledx, ledy) - 0.6), within(ledx - 0.7, ledy - 0.7, ledx + 0.7, ledy + 0.7))))
-    bg = []
     if P["ring"]:
         sbox = within(scx - slot_hx, scy - slot_hy, scx + slot_hx, scy + slot_hy)
         tg.append(("고리 슬롯", P["slotFillet"], both(at_z(plateTop), sbox)))
@@ -1378,18 +1652,23 @@ def build(P, D):
         from OCP.BRepClass3d import BRepClass3d_SolidClassifier
         clf = BRepClass3d_SolidClassifier(top)
         for m in members:
-            if m["ref"] == "SW1" and P["btn"]:
-                continue                      # the key cap sits in an open seat
+            if m["ref"] == "SW1" and (cap or flex):
+                continue
+            if m["ref"] == "D4" and P["ledMode"] != "none":
+                continue                      # the LED window / hole is thin by design                      # the key cap sits in an open seat
             b_ = parts[m["ref"]]
             zt_ = b_[5] + c + 0.35
-            y_lo = max(b_[1] - c, m["clip"] + lip + 0.05) if m["ref"] in ("J1", "J2") else b_[1] - c
+            y_lo = (usbFace + 0.1 if m["ref"] == "J1" else max(b_[1] - c, m["clip"] + lip + 0.05)) \
+                if m["ref"] in ("J1", "J2") else b_[1] - c
             bad_ = 0
             for i_ in range(3):              # corners, edge midpoints, centre
                 for j_ in range(3):
                     px_ = b_[0] - c + (b_[3] - b_[0] + 2 * c) * i_ / 2
                     py_ = y_lo + (b_[4] + c - y_lo) * j_ / 2
-                    if P["btn"] and math.hypot(px_ - swx, py_ - swy) < cbD / 2 + 0.2 and zt_ < cbTop + 0.2:
+                    if cap and math.hypot(px_ - swx, py_ - swy) < cbD / 2 + 0.2 and zt_ < cbTop + 0.2:
                         continue              # inside the key cap's seat, open by design
+                    if flex_info and any(inside(f_, px_, py_, 1e-3) != TopAbs_OUT for f_ in flex_info["face"]):
+                        continue              # in the key's U slot, open by design
                     clf.Perform(gp_Pnt(px_, py_, zt_), 1e-6)
                     if clf.State() != TopAbs_IN and inside(plate_face, px_, py_, 1e-3) == TopAbs_IN:
                         bad_ += 1
@@ -1410,18 +1689,39 @@ def build(P, D):
 
     # ---- separate key cap: flange keeps it captive, stem rises above the surface
     shapes = {"top": top, "bottom": bottom}
-    if P["btn"]:
+    if cap:
         if k_btn not in _CACHE:
             wk = []
-            cap = fuse([zcyl(swx, swy, flangeD / 2, swTop + 0.1, swTop + 0.9),
-                        zcyl(swx, swy, keyD / 2, swTop + 0.85, key_top + P["keyRise"])])
-            cap = fillet(cap, [("윗모서리", min(0.8, keyD / 2 - 0.2, P["keyRise"] + 0.5),
-                                at_z(key_top + P["keyRise"])),
-                               ("플랜지", 0.2, at_z(swTop + 0.1))], wk, "버튼")
-            cache_put(k_btn, (cap, wk))
-        cap, wk = _CACHE[k_btn]
+            cap_s = fuse([zcyl(swx, swy, flangeD / 2, swTop + 0.1, swTop + 0.9),
+                          zcyl(swx, swy, keyD / 2, swTop + 0.85, key_top + P["keyRise"])])
+            cap_s = fillet(cap_s, [("윗모서리", min(0.8, keyD / 2 - 0.2, P["keyRise"] + 0.5),
+                                    at_z(key_top + P["keyRise"])),
+                                   ("플랜지", 0.2, at_z(swTop + 0.1))], wk, "버튼")
+            cache_put(k_btn, (cap_s, wk))
+        cap_s, wk = _CACHE[k_btn]
         warnings.extend(wk)
-        shapes["button"] = cap
+        if inplace:
+            # two ties (0.6 wide, two 0.2 mm layers) from the stem to the hole
+            # wall, just under the surface: the cap prints in its seat as part
+            # of the top shell and breaks free on the first firm press
+            kt = key_top - 0.75
+            rk, rh_ = keyD / 2, (keyD + key_gap) / 2
+            ties = [box(swx + sg * (rk - 0.15) - (0 if sg > 0 else rh_ - rk + 0.45), swy - 0.3, kt,
+                        swx + sg * (rk - 0.15) + (rh_ - rk + 0.45 if sg > 0 else 0), swy + 0.3, kt + 0.4)
+                    for sg in (-1, 1)]
+            k_one = k_top + "|" + k_btn
+            if k_one not in _CACHE:
+                try:
+                    cache_put(k_one, (fuse([top, cap_s] + ties), []))
+                except RuntimeError:
+                    cache_put(k_one, (None, []))
+            if _CACHE[k_one][0] is not None:
+                shapes["top"], k_top = _CACHE[k_one][0], k_one
+            else:
+                warnings.append("버튼을 상판에 붙이지 못해 따로 내보냄 (값을 조금 바꿔 보세요)")
+                shapes["button"] = cap_s
+        else:
+            shapes["button"] = cap_s
 
     # ---- checks
     for i, (x, y) in enumerate(screws):
@@ -1430,9 +1730,26 @@ def build(P, D):
     warnings[:0] = warn_base + warn_top + warn_bot
     if P["nut"] and std > total - cb_depth + 0.05:
         warnings.append(f"M{sd:g} × {std} 끝이 하판 밑으로 {std - (total - cb_depth):.1f} mm 나옴")
+    seat_z = plateTop - cb_depth if recess == "counterbore" else plateTop
+    hardware = dict(d=sd, head_d=head_d, head_h=head_h, length=std, flat=nut_flat - 0.3, nut_t=nut_phys,
+                    screws=[[x, y, seat_z] for x, y in screws],
+                    nuts=[[x, y, plateBot + nut_depth] for x, y in screws] if P["nut"] else [])
     keys = {"top": k_top, "bottom": k_bot, "button": k_btn}
     dowel_len = (dowel_top - dowel_bot - 0.3) if dowel_top is not None else None
-    info = dict(warnings=warnings, screw=f"M{sd:g} × {std}", islands=len(islands),
+    if flex_info and flex_info["strain"] > 0.02:
+        warnings.append(f"버튼 혀 휨 변형률 {flex_info['strain'] * 100:.1f} % — 길이를 늘리거나 두께를 줄이세요 (PLA 2 % 이하)")
+    proud = head_h - cb_depth if recess == "counterbore" else 0.0
+    tip_in = (total - cb_depth) - std
+    nut_out = nut_phys - nut_depth
+    scr = f"M{sd:g} × {std}" + (f" · 머리 {proud:.1f} mm 나옴" if proud > 0.05 else "") + \
+        (f" · 너트 밑면에서 {nut_out:.1f} mm 나옴" if P["nut"] and nut_out > 0.05 else "") + \
+        (f" · 끝이 밑면 {tip_in:.1f} mm 안쪽" if P["nut"] and tip_in > 0.05 else "")
+    info = dict(warnings=warnings, screw=scr, islands=len(islands), hardware=hardware,
+                flex=(f"혀 {P['flexL']:g} × {P['flexW']:g} mm, 두께 {P['flexT']:g}, 변형률 {flex_info['strain'] * 100:.1f} %"
+                      if flex_info else None),
+                front=f"앞 벽 {by0 - cf - usbFront:.1f} mm" + (
+                    f" · USB-C 몰딩 아래 {usb_low:.1f} mm는 하판 앞 벽({usbFace - usbFront:.1f} mm)에 걸림"
+                    if usb_low > 0.05 and not P["usbRelief"] else ""),
                 dowel=(f"Ø1.75 필라멘트 {dowel_len:.1f} mm" if dowel_len else None),
                 keys={n: keys[n] for n in shapes},
                 rebuilt=[n for n, need in (("top", need_top), ("bottom", need_bot)) if need])

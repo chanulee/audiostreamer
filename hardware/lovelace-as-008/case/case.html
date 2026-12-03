@@ -55,7 +55,7 @@
   <div id="panel">
     <h1>LOVELACE AS-008 케이스</h1>
     <div class="sub">OpenCascade B-rep(정확한 곡면) 모델. 슬라이더를 놓으면 로컬 서버가 다시 만들고 STEP/STL도 함께 저장합니다.<br>
-    출력 기준: Bambu, 0.4 mm 노즐 · 0.2 mm 레이어 (레진도 가능). 상판·하판은 분할면(평평한 면)을 베드에, 버튼 캡은 플랜지를 베드에 두고 출력. 상판 보드 공간 천장은 서포트(빌드 플레이트에서만)로 받칩니다. 레진은 30–45° 기울여 분할면 쪽에 서포트. 초록 글씨가 최소값이고, 그보다 작으면 빨갛게 표시됩니다.</div>
+    출력 기준: Bambu, 0.4 mm 노즐 · 0.2 mm 레이어 (레진도 가능). 상판·하판은 분할면(평평한 면)을 베드에, 버튼 캡은 기본으로 상판과 한 번에 출력(가는 탭 2개, 첫 누름에 끊어짐). 상판 보드 공간 천장과 하판 PCB 자리 바닥은 서포트(빌드 플레이트에서만)로 받칩니다. 레진은 30–45° 기울여 분할면 쪽에 서포트. 초록 글씨가 최소값이고, 그보다 작으면 빨갛게 표시됩니다.</div>
 
     <div class="btns">
       <button data-preset="organic">오가닉 아일랜드</button>
@@ -65,6 +65,8 @@
     <h2>패드 (아일랜드)</h2>
     <label class="check"><input type="checkbox" id="blob" checked> 오가닉 덩어리: 부품마다 제 높이로 부드럽게 녹아 붙은 하나의 곡면 (끄면 평평한 아일랜드)</label>
     <div id="islandRows"></div>
+    <h2>상판 안쪽</h2>
+    <div id="cavityRows"></div>
 
     <h2>판 — 두 판을 코너 나사로 조임</h2>
     <div id="plateRows"></div>
@@ -92,7 +94,25 @@
     <div id="ringRows"></div>
 
     <h2>버튼 · LED · 커넥터</h2>
-    <label class="check"><input type="checkbox" id="btn" checked> 버튼 캡 (따로 출력하는 부품, 플랜지로 빠지지 않음)</label>
+    <label class="check"><input type="checkbox" id="btn" checked> 버튼</label>
+    <div class="row"><label><span>버튼 방식</span></label>
+      <select id="btnMode">
+        <option value="cap">버튼 캡: 따로 출력하는 작은 캡, 플랜지로 빠지지 않음</option>
+        <option value="flex">플렉셔: 상판에 U자 홈을 파서 남긴 혀가 휘며 눌림 (따로 출력할 부품 없음)</option>
+      </select></div>
+    <div class="row"><label><span>버튼 캡 출력</span></label>
+      <select id="btnPrint">
+        <option value="inplace">상판과 한 번에: 자리에 끼운 채로 출력, 가는 탭 2개가 첫 누름에 끊어짐</option>
+        <option value="separate">따로: 작은 캡을 따로 출력해서 조립</option>
+      </select></div>
+    <div class="row"><label><span>혀 방향 (고정되는 쪽)</span></label>
+      <select id="flexDir">
+        <option value="+x">오른쪽</option>
+        <option value="-x">왼쪽</option>
+        <option value="+y">위</option>
+        <option value="-y">아래</option>
+      </select></div>
+    <div id="flexRows"></div>
     <div id="keyRows"></div>
     <div class="row"><label><span>LED</span></label>
       <select id="ledMode">
@@ -101,6 +121,7 @@
         <option value="none">없음</option>
       </select></div>
     <div id="ioRows"></div>
+    <label class="check"><input type="checkbox" id="usbRelief"> 하판 앞 벽에도 USB-C 개구 (두꺼운 케이블 몰딩이 분할면 아래에서 걸리면 켜기)</label>
     <div class="row"><label><span>보드 고정 (H1)</span></label>
       <select id="h1">
         <option value="dowel">다웰: 양쪽에 Ø1.9 구멍, 1.75 mm 필라멘트 토막을 꽂음 (두 판 모두 평평한 면으로 출력)</option>
@@ -114,6 +135,7 @@
     <label class="check"><input type="checkbox" id="showTop" checked> 상판</label>
     <label class="check"><input type="checkbox" id="showBottom" checked> 하판</label>
     <label class="check"><input type="checkbox" id="showButton" checked> 버튼 캡</label>
+    <label class="check"><input type="checkbox" id="showHw" checked> M2 나사·너트</label>
     <label class="check"><input type="checkbox" id="clip"> 단면 (X 방향)</label>
 
     <h2>내보내기 (누르면 그때 STEP/STL을 out/에 쓰고 내려받음)</h2>
@@ -127,6 +149,10 @@
 import * as THREE from './vendor/three/build/three.module.js';
 
 const SLIDERS = {
+  cavityRows: [
+    ['cavityGrow', '안쪽 여유 (작은 부품)', 0, 2, 0.1, 1.4, 'mm', '패드 밖 작은 부품 자리를 공차보다 이만큼 더 넓게. 0이고 합치기도 0이면 부품마다 딱 맞는 자리'],
+    ['cavityMerge', '안쪽 합치기 거리', 0, 4, 0.1, 1.5, 'mm', '이 두 배보다 가까운 자리끼리 하나로 합침. 천장 높이는 0.4 mm 단위로 올림'],
+  ],
   islandRows: [
     ['wall', '살 두께', 0.6, 4, 0.1, 1.8, 'mm', '부품 외곽에서 패드 옆면까지', 0.8],
     ['organic', '녹임 반경', 0, 6, 0.1, 3.0, 'mm', '오가닉: 부품끼리·판과 녹아 붙는 정도 / 아일랜드: 오목 모서리 반경'],
@@ -139,15 +165,16 @@ const SLIDERS = {
     ['clear', '공차', 0.05, 0.8, 0.05, 0.4, 'mm', '부품·보드와 안쪽 면 사이 (레진은 0.2까지 줄여도 됨)', 0.2],
   ],
   plateRows: [
-    ['flangeTop', '상판 두께', 2.5, 7, 0.1, 4.0, 'mm', '분할면 위로'],
-    ['flangeBot', '하판 두께', 1, 5, 0.1, 2.5, 'mm', '분할면 아래로 (보드 밑 바닥 = 하판 두께 − 분할 높이)', 1.2],
-    ['split', '분할 높이', -1, 1.6, 0.1, 0.0, 'mm', '보드 밑면 = 0, 윗면 = 1.6'],
+    ['flangeTop', '판 윗면 높이', 2.5, 7, 0.1, 4.0, 'mm', '보드 밑면에서 판 윗면까지 (분할 높이를 바꿔도 겉모양은 그대로)'],
+    ['flangeBot', '판 밑면 깊이', 1, 5, 0.1, 1.6, 'mm', '보드 밑면에서 판 밑면까지 = 보드 밑 바닥 두께 (1.6이면 하판 가장자리 두께 = 상판)', 1.2],
+    ['split', '하판 PCB 자리 깊이 (분할 높이)', 0, 1.6, 0.1, 1.2, 'mm', '보드 밑면 = 0, 윗면 = 1.6. 0보다 크면 하판에 보드가 들어앉는 자리가 그만큼 파임'],
     ['margin', '판 여백', 3, 14, 0.5, 7, 'mm', '부품 외곽에서 판 가장자리까지 (앞쪽은 커넥터 면에 맞춤)'],
     ['plateR', '판 코너 반경', 0, 12, 0.5, 5, 'mm', ''],
     ['plateOrganic', 'AUX 쪽 곡선 반경', 1.2, 12, 0.1, 3, 'mm', '판 앞선이 AUX 면까지 내려가는 S 곡선'],
     ['plateEdge', '판 모서리 필렛', 0, 2, 0.05, 0.6, 'mm', ''],
     ['seam', '이음매 필렛', 0, 0.6, 0.05, 0.3, 'mm', '두 판이 만나는 선'],
-    ['lip', '커넥터 앞 립 두께', 0.4, 2, 0.1, 1.0, 'mm', '패드 앞면 = 커넥터 면 + 이 두께', 0.8],
+    ['lip', '커넥터 앞 립 두께', 0.4, 2, 0.1, 1.0, 'mm', '커넥터 면 앞에 남는 두께 (플러그가 끝까지 들어가려면 1.0 이하)', 0.8],
+    ['frontWall', '앞 벽 두께', 0.4, 3, 0.1, 2.0, 'mm', '보드 공간과 앞면 사이 상판 벽. 립보다 두꺼우면 판 앞선이 나오고 USB-C에 플러그 홈이 생김', 1.2],
     ['screwD', '코너 나사', 2, 3, 0.5, 2, 'M', ''],
     ['holeInset', '나사 구멍 위치 (모서리에서)', 2, 8, 0.1, 4.8, 'mm', '패드와 겹치면 안쪽으로 자동 이동', 2.4],
     ['tabLift', '탭 나사 구멍 올림', 0, 12, 0.5, 5.0, 'mm', '패드를 피해 탭이 생긴 모서리에서 구멍을 판 변을 따라 이만큼 올림. 탭은 구멍 중심 사다리꼴, 양 끝은 AUX 쪽 곡선 반경과 같은 S 곡선'],
@@ -171,16 +198,23 @@ const SLIDERS = {
     ['slotFillet', '슬롯 가장자리 필렛', 0, 1.5, 0.05, 0.8, 'mm', ''],
     ['slotEdge', '슬롯 ~ 판 가장자리', 1.0, 8, 0.1, 3.2, 'mm', '', 1.6],
   ],
+  flexRows: [
+    ['flexL', '혀 길이 (고정점 ~ 끝)', 6, 16, 0.5, 10, 'mm', '길수록 부드럽게 눌리고 덜 갈라짐'],
+    ['flexW', '혀 폭', 3, 9, 0.5, 6, 'mm', ''],
+    ['flexT', '혀 두께', 0.8, 2, 0.1, 1.2, 'mm', '안쪽에서 깎아 이 두께로. 변형률 2 % 이하 권장 (PLA)', 1.0],
+    ['flexSlot', 'U자 홈 폭', 0.4, 1.5, 0.05, 0.8, 'mm', '', 0.6],
+    ['flexTip', '스위치 중심 ~ 혀 끝', 0.8, 4, 0.1, 1.6, 'mm', '옆 부품 패드와 홈 사이 살을 남기도록'],
+  ],
   keyRows: [
-    ['keyD', '버튼 캡 지름', 2.5, 6, 0.1, 4.0, 'mm', '', 3.0],
-    ['keyRise', '버튼 캡 돌출', 0, 2, 0.1, 0.6, 'mm', '', 0.4],
+    ['keyD', '버튼 캡 지름 (캡 방식)', 2.5, 6, 0.1, 4.0, 'mm', '', 3.0],
+    ['keyRise', '버튼 캡 돌출 (캡 방식)', 0, 2, 0.1, 0.6, 'mm', '', 0.4],
     ['ledSkin', 'LED 창 남길 두께', 0.2, 1.5, 0.05, 0.6, 'mm', '얇은 창 모드. 빛이 비치려면 0.4–0.6', 0.4],
   ],
   ioRows: [
-    ['usbW', 'USB-C 개구 폭', 9, 12, 0.1, 9.6, 'mm', ''],
-    ['usbH', 'USB-C 개구 높이', 3.4, 5, 0.1, 3.9, 'mm', ''],
+    ['reliefW', 'USB-C 개구 폭', 9.6, 14, 0.1, 11.0, 'mm', '케이블 몰딩이 들어가는 크기 (USB-C 규격 최대 12.35)'],
+    ['reliefH', 'USB-C 개구 높이', 3.9, 8, 0.1, 6.6, 'mm', '케이블 몰딩 최대 6.5. 분할면 아래는 하판이 막음'],
     ['auxD', 'AUX 개구 지름', 4, 8, 0.1, 6.0, 'mm', ''],
-    ['openFillet', '개구 가장자리 필렛', 0, 1, 0.05, 0.4, 'mm', ''],
+    ['openFillet', '개구 가장자리 필렛', 0, 1, 0.05, 0.4, 'mm', 'USB-C·AUX 입구 둥근 테두리 (위 지붕이 얇으면 자동으로 줄어듦)'],
   ],
   viewRows: [
     ['quality', '곡면 품질', 0.5, 3, 0.5, 1, '', '높을수록 촘촘한 메시 (STL에도 적용)'],
@@ -193,11 +227,11 @@ const PRESETS = {
   organic: { blob: true, wall: 1.6, organic: 3.0, gap: 3.5 },
   islands: { blob: false, wall: 1.6, cornerR: 1.6, organic: 0, gap: 0, topFillet: 0.8, baseFillet: 0.4 },
 };
-const FLAGS = ['nut', 'ring', 'btn', 'blob', 'silhouette', 'melt', 'logo'];
-const SELECTS = ['ringSide', 'ledMode', 'h1', 'headRecess'];
+const FLAGS = ['nut', 'ring', 'btn', 'blob', 'silhouette', 'melt', 'logo', 'usbRelief'];
+const SELECTS = ['ringSide', 'ledMode', 'h1', 'headRecess', 'btnMode', 'btnPrint', 'flexDir'];
 const VIEW_ONLY = new Set(['explode', 'opacity', 'clipX']);
-const P = { nut: true, ring: true, btn: true, blob: true, silhouette: true, melt: true, logo: true,
-            ringSide: 'top', ledMode: 'window', h1: 'dowel', headRecess: 'counterbore' };
+const P = { nut: true, ring: true, btn: true, blob: true, silhouette: true, melt: true, logo: true, usbRelief: false,
+            ringSide: 'top', ledMode: 'window', h1: 'dowel', headRecess: 'counterbore', btnMode: 'cap', btnPrint: 'inplace', flexDir: '+x' };
 const inputs = {};
 for (const [box, rows] of Object.entries(SLIDERS)) {
   const host = document.getElementById(box);
@@ -245,6 +279,14 @@ try {
     if (!saved.rev || saved.rev < 9) Object.assign(saved, { melt: true, bottomRise: 1.2 });
     if (!saved.rev || saved.rev < 10) Object.assign(saved, { flangeBot: 2.5, sideCut: 1.5 });
     if (!saved.rev || saved.rev < 11) Object.assign(saved, { wall: 1.8, clear: 0.4, h1: 'dowel' });
+    if (!saved.rev || saved.rev < 12) Object.assign(saved, { frontWall: 1.6, usbRelief: true });
+    if (!saved.rev || saved.rev < 13) Object.assign(saved, { btnMode: 'cap', split: 0.8, cavityGrow: 0.6, cavityMerge: 1.5 });
+    if (!saved.rev || saved.rev < 14) Object.assign(saved, { flangeTop: 3.5, btnPrint: 'inplace' });
+    if (!saved.rev || saved.rev < 15) Object.assign(saved, { split: 1.2 });
+    if (!saved.rev || saved.rev < 16) Object.assign(saved, { cavityGrow: 1.4, flangeBot: 2.2, usbRelief: false });
+    if (!saved.rev || saved.rev < 17) Object.assign(saved, { reliefW: 11.0 });
+    if (!saved.rev || saved.rev < 18) Object.assign(saved, { flangeTop: 4.0 });
+    if (!saved.rev || saved.rev < 19) Object.assign(saved, { flangeBot: 1.6, frontWall: 2.0 });
     setValues(saved);
   }
 } catch (e) { /* ignore */ }
@@ -280,6 +322,44 @@ const meshes = {};
 for (const k of Object.keys(mats)) { meshes[k] = new THREE.Mesh(new THREE.BufferGeometry(), mats[k]); scene.add(meshes[k]); }
 const pcb = new THREE.Group();
 scene.add(pcb);
+// corner screws and nuts (view only, from the build info)
+const steelMat = new THREE.MeshStandardMaterial({ color: 0x9a9da3, roughness: 0.4, metalness: 0.35 });
+const hwTop = new THREE.Group(), hwBot = new THREE.Group();
+scene.add(hwTop); scene.add(hwBot);
+let hwKey = '';
+function zCyl(r, h, z0, seg = 32) {      // cylinder along +Z from z0
+  const g = new THREE.CylinderGeometry(r, r, h, seg);
+  g.rotateX(Math.PI / 2); g.translate(0, 0, z0 + h / 2);
+  return g;
+}
+function buildHardware(hw) {
+  const key = JSON.stringify(hw);
+  if (!hw || key === hwKey) return;
+  hwKey = key;
+  for (const g of [hwTop, hwBot]) while (g.children.length) { const c = g.children.pop(); c.geometry.dispose(); }
+  for (const [x, y, z] of hw.screws) {
+    // socket head cap screw: head with a hex socket, plain shank
+    const head = new THREE.Shape();
+    head.absarc(0, 0, hw.head_d / 2, 0, Math.PI * 2);
+    const sock = new THREE.Path(), s = hw.d * 0.75 / Math.sqrt(3);
+    for (let i = 0; i < 6; i++) sock[i ? 'lineTo' : 'moveTo'](s * Math.cos(i * Math.PI / 3), s * Math.sin(i * Math.PI / 3));
+    sock.closePath(); head.holes.push(sock);
+    const hg = new THREE.ExtrudeGeometry(head, { depth: hw.head_h, bevelEnabled: true, bevelThickness: 0.15,
+                                                bevelSize: 0.15, bevelSegments: 2, curveSegments: 32 });
+    hg.translate(0, 0, 0.15);
+    const hm = new THREE.Mesh(hg, steelMat); hm.position.set(x, y, z); hwTop.add(hm);
+    const sm = new THREE.Mesh(zCyl(hw.d / 2 * 0.98, hw.length, z - hw.length), steelMat);
+    sm.position.set(x, y, 0); hwTop.add(sm);
+  }
+  for (const [x, y, ztop] of hw.nuts) {
+    const nut = new THREE.Shape(), r = hw.flat / Math.sqrt(3);
+    for (let i = 0; i < 6; i++) nut[i ? 'lineTo' : 'moveTo'](r * Math.cos(i * Math.PI / 3 + Math.PI / 6), r * Math.sin(i * Math.PI / 3 + Math.PI / 6));
+    nut.closePath();
+    const hole = new THREE.Path(); hole.absarc(0, 0, hw.d / 2, 0, Math.PI * 2, true); nut.holes.push(hole);
+    const ng = new THREE.ExtrudeGeometry(nut, { depth: hw.nut_t, bevelEnabled: false, curveSegments: 24 });
+    const nm = new THREE.Mesh(ng, steelMat); nm.position.set(x, y, ztop - hw.nut_t); hwBot.add(nm);
+  }
+}
 
 const target = new THREE.Vector3(18.5, -12, 2);
 let az = -0.9, el = 0.75, dist = 175;
@@ -407,6 +487,7 @@ async function pump() {
     }
     for (const k of Object.keys(meshes)) meshes[k].userData.ok = info.parts.some(p => p.name === k);
     last = info;
+    buildHardware(info.hardware);
     updateStats(); applyView(); showFiles();
   } catch (e) {
     document.getElementById('stats').textContent = '빌드 실패: ' + e.message;
@@ -418,7 +499,7 @@ function save() {
   const vals = {};
   for (const k of Object.keys(inputs)) vals[k] = P[k];
   for (const k of FLAGS.concat(SELECTS)) vals[k] = P[k];
-  vals.rev = 11;
+  vals.rev = 19;
   localStorage.setItem('as008-case-cad5', JSON.stringify(vals));
   document.getElementById('params').value = JSON.stringify(vals);
 }
@@ -428,16 +509,20 @@ function applyView() {
     m.opacity = P.opacity; m.transparent = P.opacity < 1; m.depthWrite = P.opacity >= 1;
     m.clippingPlanes = clip;
   }
-  for (const m of [boardMat, partMat]) m.clippingPlanes = clip;
+  for (const m of [boardMat, partMat, steelMat]) m.clippingPlanes = clip;
   clipPlane.constant = P.clipX;
   meshes.top.position.z = P.explode;
   meshes.button.position.z = P.explode * 1.6;
+  pcb.position.z = P.explode * 0.45;           // the board rises halfway between the shells
+  hwTop.position.z = P.explode * 2.2;          // screws lift out above the top shell
+  hwBot.position.z = -P.explode * 0.6;         // nuts drop out below the bottom
+  hwTop.visible = hwBot.visible = document.getElementById('showHw').checked;
   pcb.visible = document.getElementById('showPcb').checked;
   meshes.top.visible = !!meshes.top.userData.ok && document.getElementById('showTop').checked;
   meshes.bottom.visible = !!meshes.bottom.userData.ok && document.getElementById('showBottom').checked;
   meshes.button.visible = !!meshes.button.userData.ok && document.getElementById('showButton').checked;
 }
-for (const id of ['clip', 'showPcb', 'showTop', 'showBottom', 'showButton'])
+for (const id of ['clip', 'showPcb', 'showTop', 'showBottom', 'showButton', 'showHw'])
   document.getElementById(id).addEventListener('change', applyView);
 function updateStats() {
   const b = new THREE.Box3();
@@ -451,7 +536,8 @@ function updateStats() {
     `상판 ${(v.top / 1000).toFixed(1)} · 하판 ${(v.bottom / 1000).toFixed(1)}` +
     (v.button ? ` · 버튼 ${(v.button / 1000).toFixed(2)}` : '') + ` cm³ · 패드 ${last.islands}개\n` +
     `코너 나사 ${last.screw} ×4` + (P.nut ? ' + 너트 포켓' : ' + 너트') +
-    (last.dowel ? `\nH1 다웰 ${last.dowel}` : '');
+    (last.dowel ? `\nH1 다웰 ${last.dowel}` : '') +
+    (last.flex ? `\n버튼 ${last.flex}` : '') + (last.front ? `\n${last.front}` : '');
   if (last.warnings.length) {
     const w = document.createElement('div');
     w.id = 'warn';
