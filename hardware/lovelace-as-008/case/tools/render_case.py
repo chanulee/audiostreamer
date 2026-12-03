@@ -11,6 +11,8 @@ Writes <out_prefix>_<view>.png for each view:
   front    connector face
   bottom   bottom shell from below, 3/4
   blayers  bottom shell from below, layer bands
+  inside   top shell from below (cavity ceilings that need support)
+  ceil     top shell from below, 0.4 mm height bands
 """
 import json
 import sys
@@ -144,6 +146,17 @@ def main():
         elif v == "front":
             render(polydata(*top[:2]) if False else polydata(np.vstack([top[0], bot[0]]),
                    np.vstack([top[1], bot[1] + len(top[0])])), ((16, -140, 20), (16, -40, 2), (0, 0, 1)), out, soft)
+        elif v == "inside":
+            # top shell from below: the cavity ceilings the slicer supports
+            render(polydata(*top[:2]), ((-20, -100, -110), F, (0, 0, 1)), out,
+                   [((-60, -120, -160), 0.8), ((90, 40, -90), 0.4), ((0, 0, -200), 0.3)])
+        elif v == "ceil":
+            # top shell from below, coloured by height band of 0.4 mm: every
+            # colour change inside is another support height
+            pos, idx = top[:2]
+            band = np.floor((pos[:, 2] - split) / 0.4 + 1e-6) % 2
+            render(polydata(pos, idx, band), ((16, -15, -200), F, (0, 1, 0), 36), out,
+                   [((16, -15, -200), 1.0)], scalars=True)
         elif v == "bottom":
             render(polydata(*bot[:2]), ((-25, -110, -95), F, (0, 0, -1)), out,
                    [((-60, -120, -160), 0.8), ((90, 40, -90), 0.35)])

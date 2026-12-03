@@ -54,7 +54,7 @@ DEFAULTS = dict(
     usbW=9.6, usbH=3.9, auxD=6.0, openFillet=0.4,
     surface="pillow", flankW=2.0, blend=1.5, levelMerge=1.0, logoMelt=True,
     layerH=0.2, boardGapZ=0.5, frontWall=2.0, usbRelief=False, reliefW=11.0, reliefH=6.6,
-    cavityGrow=1.6, cavityMerge=1.5,
+    cavityGrow=1.6, cavityMerge=1.5, cavityStyle="hollow",
     h1="dowel", quality=1.0,
 )
 
@@ -318,6 +318,38 @@ def grid_surface(xs, ys, H, step):
         return float(H[i0, j0] * (1 - fi) * (1 - fj) + H[i0 + 1, j0] * fi * (1 - fj) +
                      H[i0, j0 + 1] * (1 - fi) * fj + H[i0 + 1, j0 + 1] * fi * fj)
     return dict(face=face, zmax=float(H.max()) + 0.5, at=at, H=H, xs=xs, ys=ys)
+
+
+def eroded_surface(hf, r, step=0.4, fine=0.2, margin=0.05):
+    """Inner skin of a height-map surface: the outer surface eroded by a
+    ball of radius r (every point of the result lies at least r from the
+    outer surface), as a B-spline face plus interpolator."""
+    import numpy as np
+    H, xs, ys = hf["H"], hf["xs"], hf["ys"]
+    fx = np.arange(xs[0], xs[-1] + 1e-9, fine)
+    fy = np.arange(ys[0], ys[-1] + 1e-9, fine)
+    Hx = np.array([np.interp(fx, xs, H[:, j]) for j in range(H.shape[1])]).T          # (fx, ys)
+    Hf = np.array([np.interp(fy, ys, Hx[i, :]) for i in range(Hx.shape[0])])          # (fx, fy)
+    n = int(math.ceil(r / fine))
+    E = Hf - r
+    pad = np.pad(Hf, n, mode="edge")
+    for di in range(-n, n + 1):
+        for dj in range(-n, n + 1):
+            d2 = (di * fine) ** 2 + (dj * fine) ** 2
+            if d2 > r * r + 1e-9:
+                continue
+            sh = pad[n + di:n + di + Hf.shape[0], n + dj:n + dj + Hf.shape[1]]
+            E = np.minimum(E, sh - math.sqrt(max(r * r - d2, 0.0)))
+    k = max(1, int(round(step / fine)))
+    xs2, ys2 = fx[::k], fy[::k]
+    # min over each coarse cell, so the smoothing spline never eats into r
+    Ec = np.full((len(xs2), len(ys2)), np.inf)
+    for a_ in range(-k // 2, k // 2 + 1):
+        for b_ in range(-k // 2, k // 2 + 1):
+            ii = np.clip(np.arange(len(xs2)) * k + a_, 0, E.shape[0] - 1)
+            jj = np.clip(np.arange(len(ys2)) * k + b_, 0, E.shape[1] - 1)
+            Ec = np.minimum(Ec, E[np.ix_(ii, jj)])
+    return grid_surface(xs2, ys2, Ec - margin, step)
 
 
 def pillow_heightfield(regions, base_z, bb, step, flank_w, blend, flat_edge=None, band=(0.9, 1.6), cover=()):
@@ -929,7 +961,7 @@ BOTTOM_ONLY = {"flangeBot", "silhouette", "melt", "bottomRise", "silGrow", "silR
                "logoX", "logoY", "nut", "logoMelt"}
 FLEX = {"flexDir", "flexL", "flexW", "flexT", "flexSlot", "flexTip"}
 TOP_ONLY = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "ledMode", "ledSkin", "gridStep", "keyRise",
-            "btnMode", "btnPrint", "cavityGrow", "cavityMerge", "layerH", "surface", "flankW", "blend",
+            "btnMode", "btnPrint", "cavityGrow", "cavityMerge", "cavityStyle", "layerH", "surface", "flankW", "blend",
             "levelMerge"} | FLEX
 # top parameters applied after the base stage (openings, holes, slot, rim fillets)
 TOP_FINAL = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "screwD", "holeInset", "slotL", "slotW",
@@ -1253,6 +1285,8 @@ def build(P, D):
                             changed = True
                     if not changed:
                         break
+                for m in group:
+                    m["level"] = lv[m["ref"]]
                 for L_ in sorted(set(lv.values()), reverse=True):
                     # only pads at this level bridge each other: closing all
                     # pads at or above it turned the whole board into one
@@ -1298,6 +1332,11 @@ def build(P, D):
     z_isl = split + P["seam"] + 0.02
     # ---- stage cache: rebuild only what the changed parameters touch
     k_base, k_top, k_bot, k_btn = stage_keys(P)
+    # this build's cached stages become the newest entries, so the puts later
+    # in the same build never evict one of them (oldest goes first)
+    for k_ in (k_base, k_top, k_bot, k_btn, k_top + "|" + k_btn, k_top + "|" + k_btn + "|one"):
+        if k_ in _CACHE:
+            _CACHE[k_] = _CACHE.pop(k_)
     need_top = k_top not in _CACHE
     need_base = need_top and k_base not in _CACHE
     need_bot = k_bot not in _CACHE
@@ -1504,6 +1543,19 @@ def build(P, D):
         top_only.append(box(bx0 - c, by0 - cf, split - 0.5, bx1 + c, by1 + c, 0.01))
     g_, step_ = c + P["cavityGrow"], 0.4
     cap_z = plateTop - P["skin"]
+    hollow = P["cavityStyle"] == "hollow" and hf is not None
+    clean = P["cavityStyle"] == "clean" or hollow
+    if clean:
+        # few flat ceilings, so the slicer's supports stand at a handful of
+        # heights and come out in large pieces: one ceiling over the whole
+        # board under the flat plate (every part that is not under a pad
+        # fits below plate top - skin), and under each pad one ceiling a
+        # wall below the pad top. Pockets that share a ceiling merge.
+        base_z = math.floor(cap_z / 0.05 + 1e-6) * 0.05
+        if not hollow:
+            pockets.append(extrude(rect_face(bx0 - c, by0 - cf, bx1 + c, by1 + c), T - 0.01, base_z))
+        ceil_feet, ceil_ranges = [], []
+        hollow_feet = [rect_face(bx0 - c, by0 - cf, bx1 + c, by1 + c)]
     for ref, b in parts.items():
         y0 = max(b[1] - c, by0 - cf) if b[1] >= by0 - 0.01 else b[1] - c
         if ref == "J1":
@@ -1519,10 +1571,25 @@ def build(P, D):
             # ceilings snapped up to 0.05 mm: parts 0.01 mm apart in height
             # would leave sliver steps that break the boolean
             zc_ = math.ceil((b[5] + c) / 0.05 - 1e-6) * 0.05
+            if clean:
+                # allowed ceiling range: clear the part, keep a full wall
+                # under the pad; the heights are picked together below
+                m_ = next((m for m in members if m["ref"] == ref), None)
+                need_ = max(zc_, base_z)
+                hi_ = need_
+                if m_ is not None and "level" in m_:
+                    hi_ = max(need_, math.floor((m_["level"] - t - 0.1) / 0.05 + 1e-6) * 0.05)
+                if z0_ < T - 0.02:
+                    pockets.append(box(b[0] - c, y0, z0_, b[3] + c, b[4] + c, T))   # part below the board top
+                ceil_ranges.append([need_, hi_, rect_face(b[0] - c, y0, b[3] + c, b[4] + c), m_])
+                hollow_feet.append(rect_face(b[0] - c, y0, b[3] + c, b[4] + c))
+                continue
             pockets.append(box(b[0] - c, y0, z0_, b[3] + c, b[4] + c, zc_))
             if b[2] >= T - 0.1 or ref in ("J1", "J2"):
                 tall.append((zc_, rect_face(b[0] - c, max(y0, by0 - cf), b[3] + c, b[4] + c)))
             continue
+        if clean:
+            continue                          # under the base ceiling
         lvl = max(min(math.ceil((b[5] + c - split) / step_ - 1e-6) * step_ + split, cap_z), b[5] + c)
         x0_, y0_ = max(b[0] - g_, bx0 - c), max(b[1] - g_, by0 - cf)
         x1_, y1_ = min(b[3] + g_, bx1 + c), min(b[4] + g_, by1 + c)
@@ -1532,6 +1599,54 @@ def build(P, D):
         # the seat itself: the closings turn it into offset curves, and an
         # arc lying on the seat's own wall blows up the boolean's tolerances
         tall.append((cbTop, circle_face(swx, swy, cbD / 2 - 0.05)))
+    inner_hf = None
+    if hollow:
+        # everything under the board (and parts hanging past it) is hollowed
+        # out up to an even skin under the outer surface: the inside has no
+        # part-shaped steps at all. Around the key seat the hollow stops at
+        # the seat's ceiling, so the cap's flange is still held.
+        inner_hf = eroded_surface(hf, P["skin"])
+        hb_ = BRepPrimAPI_MakePrism(inner_hf["face"], gp_Vec(0, 0, -(inner_hf["zmax"] - T + 5))).Shape()
+        region_ = union2d(hollow_feet)
+        hol_ = common(hb_, fuse([extrude(f_, T - 0.01, inner_hf["zmax"] + 1) for f_ in region_]))
+        if cap:
+            hol_ = cut(hol_, [zcyl(swx, swy, cbD / 2 + 1.2, cbTop, inner_hf["zmax"] + 2)])
+        pockets.append(hol_)
+        ceil_ranges = []
+    if clean:
+        if cap:
+            ceil_ranges.append([cbTop, cbTop, circle_face(swx, swy, cbD / 2 - 0.05), None])
+        # as few ceiling heights as possible: interval stabbing, each chosen
+        # height is the top of the range that ends lowest, shared by every
+        # pocket whose range contains it (module and USB-C share one, ...)
+        todo_ = sorted(ceil_ranges, key=lambda r_: r_[1])
+        while todo_:
+            z_ = todo_[0][1]
+            hit_ = [r_ for r_ in todo_ if r_[0] - 1e-6 <= z_ <= r_[1] + 1e-6]
+            for r_ in hit_:
+                ceil_feet.append((z_, r_[2]))
+                if r_[3] is not None:
+                    r_[3]["ceil"] = z_
+            todo_ = [r_ for r_ in todo_ if r_ not in hit_]
+        for L_ in sorted({round(l_, 3) for l_, _ in ceil_feet if l_ > base_z + 0.01}, reverse=True):
+            # each ceiling's region also takes in the taller pockets, so no
+            # fin stands between a pocket and a taller neighbour
+            fs_ = [f_ for l_, f_ in ceil_feet if l_ >= L_ - 1e-6]
+            # a ceiling above the base stays under pads tall enough to cover
+            # it (the bridges of the closing must not reach out under the
+            # flat plate, where the surface is lower)
+            cover_ = [rect_face(m["box"][0] - 0.6 * t, m["box"][1] - 0.6 * t - (5.0 if m["front"] else 0.0),
+                                m["box"][2] + 0.6 * t, m["box"][3] + 0.6 * t)
+                      for m in members if m.get("level", m["top"] + c + t + 0.1) >= L_ + t + 0.1 - 1e-6]
+            if cap and L_ <= cbTop + 1e-6:
+                cover_.append(circle_face(swx, swy, cbD / 2 + 0.3))   # the key seat is open anyway
+            if not cover_:
+                continue
+            allow_ = closing(cover_, 0.5)      # no hairline notches between neighbours
+            for f_ in closing(fs_, P["cavityMerge"]):
+                for a_ in allow_:
+                    for g2 in items(common(f_, a_), TopAbs_FACE):
+                        pockets.append(extrude(g2, T - 0.01, L_))
     levels = sorted({round(l_, 3) for l_, _ in tiers}, reverse=True)
     for L_ in levels:
         # taller pockets join in, so the closing also bridges the thin fins
@@ -1541,7 +1656,7 @@ def build(P, D):
         for f_ in closing(fs_, P["cavityMerge"]):
             for g2 in items(common(f_, board_), TopAbs_FACE):
                 pockets.append(extrude(g2, T - 0.01, L_))
-    if cap and P["cavityMerge"] > 0:
+    if cap and P["cavityMerge"] > 0 and not clean:
         # the key cap seat is wide; where a taller pocket stands close to it,
         # join the two instead of leaving a thin wall between them
         seat_ = circle_face(swx, swy, cbD / 2 - 0.05)
@@ -1566,8 +1681,14 @@ def build(P, D):
             zs += [L for L, faces in i["levels"] if any(inside(f_, x, y, 1e-3) == TopAbs_IN for f_ in faces)]
         return max(zs)
     ledx, ledy = (led[0] + led[3]) / 2, (led[1] + led[4]) / 2
-    if P["ledMode"] == "window":
+    if P["ledMode"] == "window" and not hollow:     # hollow: the even skin is the window
         zt = surface_over(ledx, ledy) - P["ledSkin"]
+        if clean:
+            # reuse a ceiling height already in use when one fits (skin at
+            # least 0.4 mm), so the window adds no support height of its own
+            fits_ = [l_ for l_, _ in ceil_feet if led[5] + c <= l_ <= surface_over(ledx, ledy) - 0.4]
+            if fits_:
+                zt = min(fits_, key=lambda l_: abs(l_ - zt))
         if zt > led[5] + c:
             pockets.append(extrude(rrect_face(ledx, ledy, 1.4, 0.9, 0.9), T, zt))
     if cap:
@@ -1811,7 +1932,7 @@ def build(P, D):
             if m["ref"] == "D4" and P["ledMode"] != "none":
                 continue                      # the LED window / hole is thin by design                      # the key cap sits in an open seat
             b_ = parts[m["ref"]]
-            zt_ = b_[5] + c + 0.35
+            zt_ = max(b_[5] + c, m.get("ceil", 0.0)) + 0.35   # just above the pocket ceiling
             y_lo = (usbFace + 0.1 if m["ref"] == "J1" else max(b_[1] - c, m["clip"] + lip + 0.05)) \
                 if m["ref"] in ("J1", "J2") else b_[1] - c
             bad_ = 0
@@ -1823,7 +1944,8 @@ def build(P, D):
                         continue              # inside the key cap's seat, open by design
                     if flex_info and any(inside(f_, px_, py_, 1e-3) != TopAbs_OUT for f_ in flex_info["face"]):
                         continue              # in the key's U slot, open by design
-                    clf.Perform(gp_Pnt(px_, py_, zt_), 1e-6)
+                    zq_ = inner_hf["at"](px_, py_) + 0.3 if inner_hf is not None else zt_   # just above the skin's inside
+                    clf.Perform(gp_Pnt(px_, py_, zq_), 1e-6)
                     if clf.State() != TopAbs_IN and inside(plate_face, px_, py_, 1e-3) == TopAbs_IN:
                         bad_ += 1
             if bad_:

@@ -71,6 +71,12 @@
       </select></div>
     <div id="islandRows"></div>
     <h2>상판 안쪽</h2>
+    <div class="row"><label><span>안쪽 천장</span></label>
+      <select id="cavityStyle">
+        <option value="hollow">비움: 보드 위를 바깥 면에서 고른 두께(판이 덮는 최소 두께)만 남기고 다 비움 (안쪽에 부품 모양 단이 없음)</option>
+        <option value="clean">정리: 판 아래는 천장 하나, 패드 아래는 패드마다 천장 하나</option>
+        <option value="terrace">계단: 작은 부품마다 0.4 mm 단위 계단 (예전 방식)</option>
+      </select></div>
     <div id="cavityRows"></div>
 
     <h2>판 — 두 판을 코너 나사로 조임</h2>
@@ -148,8 +154,9 @@
     <div class="btns">
       <button id="dlGlb">전체 모델 GLB</button>
       <button id="dlStl">전체 모델 STL</button>
+      <button id="toStudio" title="조립 모델을 out/assembly.glb로 저장하고 경로 추적 렌더 스튜디오를 엽니다">렌더 스튜디오로 →</button>
     </div>
-    <div class="sub">GLB는 부품마다 이름·색이 들어간 glTF (미터 단위, Y 위). 웹 렌더러에 넣을 때 쓰세요. STL은 한 덩어리 메시(mm).</div>
+    <div class="sub">GLB는 부품마다 이름·색이 들어간 glTF (미터 단위, Y 위). 케이스는 화면용보다 촘촘한 메시에 실제 곡면에서 구한 법선을 넣어 렌더러에서 매끈하게 보입니다(10–20초). STL은 한 덩어리 메시(mm).</div>
     <h2>내보내기 (누르면 그때 STEP/STL을 out/에 쓰고 내려받음)</h2>
     <div class="btns" id="files"></div>
     <h2>현재 값</h2>
@@ -245,9 +252,9 @@ const PRESETS = {
   islands: { blob: false, wall: 1.6, cornerR: 1.6, organic: 0, gap: 0, topFillet: 0.8, baseFillet: 0.4 },
 };
 const FLAGS = ['nut', 'ring', 'btn', 'blob', 'silhouette', 'melt', 'logo', 'usbRelief', 'logoMelt'];
-const SELECTS = ['ringSide', 'ledMode', 'h1', 'headRecess', 'btnMode', 'btnPrint', 'flexDir', 'surface'];
+const SELECTS = ['ringSide', 'ledMode', 'h1', 'headRecess', 'btnMode', 'btnPrint', 'flexDir', 'surface', 'cavityStyle'];
 const VIEW_ONLY = new Set(['explode', 'opacity', 'clipX']);
-const P = { nut: true, ring: true, btn: true, blob: true, silhouette: true, melt: true, logo: true, usbRelief: false, logoMelt: true, surface: 'pillow',
+const P = { nut: true, ring: true, btn: true, blob: true, silhouette: true, melt: true, logo: true, usbRelief: false, logoMelt: true, surface: 'pillow', cavityStyle: 'hollow',
             ringSide: 'top', ledMode: 'window', h1: 'dowel', headRecess: 'counterbore', btnMode: 'cap', btnPrint: 'inplace', flexDir: '+x' };
 const inputs = {};
 for (const [box, rows] of Object.entries(SLIDERS)) {
@@ -307,6 +314,7 @@ try {
     if (!saved.rev || saved.rev < 20) Object.assign(saved, { cavityGrow: 1.6, boardGapZ: 0.5, gap: 3.0, cornerR: 1.6,
                                                              topFillet: 0.8, baseFillet: 0.4, skin: 0.8, clear: 0.4 });
     if (!saved.rev || saved.rev < 21) Object.assign(saved, { logoH: 1.0, logoMelt: true });
+    if (!saved.rev || saved.rev < 22) Object.assign(saved, { cavityStyle: 'hollow' });
     setValues(saved);
   }
 } catch (e) { /* ignore */ }
@@ -519,7 +527,7 @@ function save() {
   const vals = {};
   for (const k of Object.keys(inputs)) vals[k] = P[k];
   for (const k of FLAGS.concat(SELECTS)) vals[k] = P[k];
-  vals.rev = 21;
+  vals.rev = 22;
   localStorage.setItem('as008-case-cad5', JSON.stringify(vals));
   document.getElementById('params').value = JSON.stringify(vals);
 }
@@ -628,8 +636,32 @@ function download(blob, name) {
   a.href = URL.createObjectURL(blob); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
-function exportGlb() {
+async function smoothParts() {
+  // render-quality case meshes from the server (fine tessellation, normals
+  // from the exact surface); PCBA and screws stay as in the viewer
+  const res = await fetch('smooth', { method: 'POST' });
+  const buf = await res.arrayBuffer();
+  if (!res.ok) throw new Error('smooth export failed');
+  const dv = new DataView(buf), hl = dv.getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
+  let off = 4 + hl;
+  const out = {};
+  for (const p of head.parts) {
+    const pos = new Float32Array(buf.slice(off, off + p.nv * 12)); off += p.nv * 12;
+    const nrm = new Float32Array(buf.slice(off, off + p.nv * 12)); off += p.nv * 12;
+    const idx = new Uint32Array(buf.slice(off, off + p.nt * 12)); off += p.nt * 12;
+    out[p.name] = { pos, nrm, idx };
+  }
+  const NAME = { top: 'case_top', bottom: 'case_bottom', button: 'key_cap' };
   const parts = assembledParts();
+  for (const [k, v] of Object.entries(out)) {
+    const pt = parts.find(p => p.name === NAME[k]);
+    if (pt) Object.assign(pt, v);
+  }
+  return parts;
+}
+async function exportGlb() {
+  const parts = await smoothParts();
   const bufs = [], views = [], accessors = [], meshesJ = [], nodes = [], materials = [];
   let off = 0;
   const addView = (arr) => {
@@ -641,13 +673,22 @@ function exportGlb() {
     for (let k = 0; k < p.pos.length; k += 3)
       for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], p.pos[k + a]); mx[a] = Math.max(mx[a], p.pos[k + a]); }
     const cnt = p.pos.length / 3;
+    const a0 = accessors.length;
     accessors.push({ bufferView: addView(p.pos), componentType: 5126, count: cnt, type: 'VEC3', min: mn, max: mx });
     accessors.push({ bufferView: addView(p.nrm), componentType: 5126, count: cnt, type: 'VEC3' });
+    let ia = -1;
+    if (p.idx) {
+      ia = accessors.length;
+      const v = addView(p.idx); views[v].target = 34963;
+      accessors.push({ bufferView: v, componentType: 5125, count: p.idx.length, type: 'SCALAR' });
+    }
     const c = p.mat.color;
     materials.push({ name: p.name, pbrMetallicRoughness: {
       baseColorFactor: [c.r, c.g, c.b, 1], metallicFactor: p.mat.metalness ?? 0, roughnessFactor: p.mat.roughness ?? 0.8 },
       doubleSided: true });
-    meshesJ.push({ name: p.name, primitives: [{ attributes: { POSITION: 2 * i, NORMAL: 2 * i + 1 }, material: i }] });
+    const prim = { attributes: { POSITION: a0, NORMAL: a0 + 1 }, material: i };
+    if (ia >= 0) prim.indices = ia;
+    meshesJ.push({ name: p.name, primitives: [prim] });
     nodes.push({ name: p.name, mesh: i });
   });
   // millimetres, Z up -> glTF metres, Y up
@@ -667,8 +708,13 @@ function exportGlb() {
   bh.setUint32(0, off, true); bh.setUint32(4, 0x004E4942, true);
   return new Blob([head, jfull, bh, ...bufs], { type: 'model/gltf-binary' });
 }
-function exportStl() {
-  const parts = assembledParts();
+async function exportStl() {
+  const parts = (await smoothParts()).map(p => {
+    if (!p.idx) return p;
+    const P = new Float32Array(p.idx.length * 3);
+    for (let k = 0; k < p.idx.length; k++) P.set(p.pos.subarray(p.idx[k] * 3, p.idx[k] * 3 + 3), k * 3);
+    return { name: p.name, pos: P };
+  });
   const nt = parts.reduce((a, p) => a + p.pos.length / 9, 0);
   const buf = new ArrayBuffer(84 + nt * 50), dv = new DataView(buf);
   new TextEncoder().encodeInto('LOVELACE AS-008 assembly (mm)', new Uint8Array(buf, 0, 80));
@@ -686,8 +732,24 @@ function exportStl() {
     }
   return new Blob([buf], { type: 'model/stl' });
 }
-document.getElementById('dlGlb').onclick = () => download(exportGlb(), 'lovelace-as-008-assembly.glb');
-document.getElementById('dlStl').onclick = () => download(exportStl(), 'lovelace-as-008-assembly.stl');
+for (const [id, fn, name] of [['dlGlb', exportGlb, 'lovelace-as-008-assembly.glb'],
+                              ['dlStl', exportStl, 'lovelace-as-008-assembly.stl']]) {
+  const b = document.getElementById(id);
+  b.onclick = async () => {
+    const t = b.textContent; b.disabled = true; b.textContent = '만드는 중… (고품질 메시)';
+    try { download(await fn(), name); } catch (e) { alert(e.message); }
+    b.disabled = false; b.textContent = t;
+  };
+}
+document.getElementById('toStudio').onclick = async (e) => {
+  const b = e.currentTarget, t = b.textContent; b.disabled = true; b.textContent = '만드는 중… (고품질 메시)';
+  try {
+    const r = await fetch('studio-assembly', { method: 'POST', body: await exportGlb() });   // exportGlb is async (smooth meshes)
+    if (!r.ok) throw new Error((await r.json()).error);
+    window.open('studio/studio.html', 'lovelace-studio');
+  } catch (err) { alert('스튜디오로 보내지 못했습니다: ' + err.message); }
+  b.disabled = false; b.textContent = t;
+};
 window.__case_export = { assembledParts, exportGlb, exportStl };
 
 (async () => {

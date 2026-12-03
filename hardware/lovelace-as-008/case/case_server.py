@@ -4,6 +4,7 @@
 
 POST /build  (JSON parameters) -> binary meshes for the viewer
 POST /export                   -> writes STEP + STL of the last build to out/
+POST /studio-assembly  (GLB)   -> saves out/assembly.glb for studio/studio.html
 
 Builds run in a worker process (OpenCascade can crash outright on some
 fillet inputs; the worker is restarted instead of losing the server). The
@@ -61,6 +62,58 @@ def mesh_fast(shape, quality):
     return pos, idx, abs(vol)
 
 
+def mesh_smooth(shape, lin=0.015, ang=0.08):
+    """Render-quality mesh: fine tessellation and per-vertex normals taken
+    from the exact surface (not guessed from triangles), face by face, so
+    curved B-spline areas shade smoothly instead of showing facet bands."""
+    import numpy as np
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepLib import BRepLib_ToolTriangulatedShape
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    shape = BRepBuilderAPI_Copy(shape).Shape()     # keep the viewer's own (coarser) mesh on the original
+    BRepMesh_IncrementalMesh(shape, lin, False, ang, True)
+    P, N, I = [], [], []
+    base = 0
+    ex = TopExp_Explorer(shape, TopAbs_FACE)
+    while ex.More():
+        f = TopoDS.Face_s(ex.Current())
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(f, loc)
+        ex.Next()
+        if tri is None:
+            continue
+        if not tri.HasNormals():
+            BRepLib_ToolTriangulatedShape.ComputeNormals_s(f, tri)
+        tr = loc.Transformation()
+        rev = f.Orientation() == TopAbs_REVERSED
+        n = tri.NbNodes()
+        pts = np.empty((n, 3), np.float32)
+        nrm = np.empty((n, 3), np.float32)
+        for i in range(1, n + 1):
+            p = tri.Node(i).Transformed(tr)
+            d = tri.Normal(i)
+            v = d.XYZ()
+            tr.Transforms(v)            # rotation part only for a direction
+            pts[i - 1] = (p.X(), p.Y(), p.Z())
+            nrm[i - 1] = (v.X(), v.Y(), v.Z())
+        if rev:
+            nrm = -nrm
+        L = np.linalg.norm(nrm, axis=1, keepdims=True)
+        nrm /= np.maximum(L, 1e-9)
+        t = np.empty((tri.NbTriangles(), 3), np.uint32)
+        for k in range(1, tri.NbTriangles() + 1):
+            a_, b_, c_ = tri.Triangle(k).Get()
+            t[k - 1] = (a_ - 1, c_ - 1, b_ - 1) if rev else (a_ - 1, b_ - 1, c_ - 1)
+        P.append(pts); N.append(nrm); I.append(t + base)
+        base += n
+    return np.vstack(P), np.vstack(N), np.vstack(I)
+
+
 def write_stl(pos, idx, path):
     import numpy as np
     tri = pos[idx]
@@ -107,6 +160,18 @@ def worker_loop(conn, data):
                 body = [struct.pack("<I", len(head)), head]
                 for _, p, i in parts:
                     body += [p.tobytes(), i.tobytes()]
+                conn.send(("ok", b"".join(body)))
+            elif msg[0] == "smooth":
+                # render-quality meshes of the last build for the GLB export
+                parts = []
+                for name, shape in last.get("shapes", {}).items():
+                    pos, nrm, idx = mesh_smooth(shape)
+                    parts.append((name, pos, nrm, idx))
+                head = json.dumps({"parts": [{"name": n, "nv": len(p), "nt": len(i)} for n, p, _, i in parts]}).encode()
+                head += b" " * (-len(head) % 4)
+                body = [struct.pack("<I", len(head)), head]
+                for _, p, nr, i in parts:
+                    body += [p.astype("<f4").tobytes(), nr.astype("<f4").tobytes(), i.astype("<u4").tobytes()]
                 conn.send(("ok", b"".join(body)))
             elif msg[0] == "export":
                 OUT.mkdir(exist_ok=True)
@@ -164,6 +229,17 @@ class Handler(SimpleHTTPRequestHandler):
                 ctype = "application/octet-stream"
             elif self.path == "/export":
                 blob = WORKER.call(("export",))
+                ctype = "application/json"
+            elif self.path == "/smooth":
+                blob = WORKER.call(("smooth",))
+                ctype = "application/octet-stream"
+            elif self.path == "/studio-assembly":
+                # assembled GLB from the viewer, picked up by studio/studio.html
+                if body[:4] != b"glTF":
+                    raise ValueError("not a GLB")
+                OUT.mkdir(exist_ok=True)
+                (OUT / "assembly.glb").write_bytes(body)
+                blob = json.dumps({"path": "out/assembly.glb", "bytes": len(body)}).encode()
                 ctype = "application/json"
             else:
                 self.send_error(404)
