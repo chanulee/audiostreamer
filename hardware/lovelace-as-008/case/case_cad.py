@@ -52,7 +52,7 @@ DEFAULTS = dict(
     flexDir="+x", flexL=10.0, flexW=6.0, flexT=1.2, flexSlot=0.8, flexTip=1.6,
     ledMode="window", ledSkin=0.6,
     usbW=9.6, usbH=3.9, auxD=6.0, openFillet=0.4,
-    frontWall=2.0, usbRelief=False, reliefW=11.0, reliefH=6.6,
+    layerH=0.2, frontWall=2.0, usbRelief=False, reliefW=11.0, reliefH=6.6,
     cavityGrow=1.4, cavityMerge=1.5,
     h1="dowel", quality=1.0,
 )
@@ -307,7 +307,7 @@ def blob_heightfield(boxes, base_z, wall, k, bb, step, flat_edge=None, band=(0.9
         fi, fj = i - i0, j - j0
         return float(H[i0, j0] * (1 - fi) * (1 - fj) + H[i0 + 1, j0] * fi * (1 - fj) +
                      H[i0, j0 + 1] * (1 - fi) * fj + H[i0 + 1, j0 + 1] * fi * fj)
-    return dict(face=face, zmax=float(H.max()) + 0.5, at=at)
+    return dict(face=face, zmax=float(H.max()) + 0.5, at=at, H=H, xs=xs, ys=ys)
 
 
 def region_sdf(faces, X, Y, spacing=0.12, reach=4.0):
@@ -864,7 +864,7 @@ BOTTOM_ONLY = {"flangeBot", "silhouette", "melt", "bottomRise", "silGrow", "silR
                "logoX", "logoY", "nut"}
 FLEX = {"flexDir", "flexL", "flexW", "flexT", "flexSlot", "flexTip"}
 TOP_ONLY = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "ledMode", "ledSkin", "gridStep", "keyRise",
-            "btnMode", "btnPrint", "cavityGrow", "cavityMerge"} | FLEX
+            "btnMode", "btnPrint", "cavityGrow", "cavityMerge", "layerH"} | FLEX
 # top parameters applied after the base stage (openings, holes, slot, rim fillets)
 TOP_FINAL = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "screwD", "holeInset", "slotL", "slotW",
              "slotR", "slotFillet", "slotEdge", "keyRise"} | FLEX
@@ -893,6 +893,16 @@ def build(P, D):
     # the browser sends whole-number sliders as ints (4, not 4.0); numpy arrays
     # built from them became integer arrays and truncated every height
     P = {k_: float(v_) if isinstance(v_, int) and not isinstance(v_, bool) else v_ for k_, v_ in P.items()}
+    lay_ = P["layerH"]
+
+    def on_layer(h):
+        """Height above the bed moved up to a quarter layer past a slice
+        plane (Bambu 0.2 mm: 0.05, 0.25, ...), clear of both the layer tops
+        and the mid-layer planes slicers sample."""
+        if lay_ <= 0:
+            return h
+        off = lay_ / 4
+        return off + math.ceil((h - off) / lay_ - 1e-6) * lay_
     warnings = []
     T = D["thickness"]
     bx0, by0, bx1, by1 = D["board"]
@@ -1127,8 +1137,12 @@ def build(P, D):
         # front parts run well past the face, so their top stays full height
         # right to the front edge (the box's rounded edge falls outside the
         # plate): the lip and the plug relief keep a full roof
+        # pad tops between two slice planes: a flat top lying on a layer line
+        # prints a stray partial layer wherever its last 0.01 mm of noise or
+        # its soft shoulder crosses the plane
         blob_boxes = [(m["box"][0], min(m["box"][1], m["clip"] - t - 1.5) if m["front"] else m["box"][1],
-                       plateTop - 3.0, *m["box"][2:], m["top"] + c) for m in members]
+                       plateTop - 3.0, *m["box"][2:],
+                       split + on_layer(m["top"] + c + t + 0.1 - split) - (t + 0.1)) for m in members]
         make_hf = lambda gs: blob_heightfield(blob_boxes, plateTop, t + 0.1, k, bbox(plate_face), gs,
                                               flat_edge=rim[keep], band=(P["plateEdge"] + 0.3, 1.6))
         hf = make_hf(P["gridStep"])
@@ -1225,6 +1239,8 @@ def build(P, D):
     # surface. Otherwise they are flat extrusions with fillets.
     if need_bot:
         rise = P["bottomRise"] if P["silhouette"] else 0.0
+        if P["melt"] and rise > 0.05:
+            rise = plateBot - (split - on_layer(split - (plateBot - rise)))
         zsb = plateBot - rise
         sils = []
         if rise > 0.05:
@@ -1298,7 +1314,8 @@ def build(P, D):
                         ("판 이음매", P["seam"], both(at_z(split), lambda *a: True))]
 
             def bottom_body(step_):
-                bh_ = melt_bottom(sils, lfaces, plateBot, rise, zlogo, P["logoH"], P["organic"],
+                logo_h = on_layer(split - zlogo + P["logoH"]) - (split - zlogo)
+                bh_ = melt_bottom(sils, lfaces, plateBot, rise, zlogo, logo_h, P["organic"],
                                   bbox(plate_face), step_)
                 b_ = BRepPrimAPI_MakePrism(bh_["face"], gp_Vec(0, 0, split - bh_["zmin"] + 5)).Shape()
                 return unify(common(b_, extrude(plate_face, bh_["zmin"] - 2, split)))
