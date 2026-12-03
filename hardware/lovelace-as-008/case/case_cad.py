@@ -39,9 +39,9 @@ from OCP.TopTools import TopTools_IndexedMapOfShape, TopTools_ListOfShape
 from OCP.gp import gp_Ax1, gp_Ax2, gp_Circ, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
 DEFAULTS = dict(
-    wall=1.8, cornerR=3.0, organic=3.0, gap=3.5,
+    wall=1.8, cornerR=1.6, organic=3.0, gap=3.0,
     blob=True, gridStep=0.8, silhouette=True, melt=True, bottomRise=1.2, silGrow=1.6, silR=3.0,
-    logo=True, logoW=16.0, logoH=0.6, logoX=0.0, logoY=0.0, topFillet=1.6, baseFillet=1.2,
+    logo=True, logoW=16.0, logoH=1.0, logoX=0.0, logoY=0.0, topFillet=0.8, baseFillet=0.4,
     clear=0.4, split=1.2, skin=0.8,
     flangeTop=4.0, flangeBot=1.6, margin=7.0, plateR=5.0, plateOrganic=3.0,
     plateEdge=0.6, seam=0.3, lip=1.0,
@@ -52,8 +52,9 @@ DEFAULTS = dict(
     flexDir="+x", flexL=10.0, flexW=6.0, flexT=1.2, flexSlot=0.8, flexTip=1.6,
     ledMode="window", ledSkin=0.6,
     usbW=9.6, usbH=3.9, auxD=6.0, openFillet=0.4,
-    layerH=0.2, frontWall=2.0, usbRelief=False, reliefW=11.0, reliefH=6.6,
-    cavityGrow=1.4, cavityMerge=1.5,
+    surface="pillow", flankW=2.0, blend=1.5, levelMerge=1.0, logoMelt=True,
+    layerH=0.2, boardGapZ=0.5, frontWall=2.0, usbRelief=False, reliefW=11.0, reliefH=6.6,
+    cavityGrow=1.6, cavityMerge=1.5,
     h1="dowel", quality=1.0,
 )
 
@@ -282,6 +283,15 @@ def blob_heightfield(boxes, base_z, wall, k, bb, step, flat_edge=None, band=(0.9
         Hp = np.pad(H, 1, mode="edge")
         H = (4 * Hp[1:-1, 1:-1] + Hp[:-2, 1:-1] + Hp[2:, 1:-1] + Hp[1:-1, :-2] + Hp[1:-1, 2:]) / 8.0
     H = np.maximum(H, base_z)
+    return grid_surface(xs, ys, H, step)
+
+
+def grid_surface(xs, ys, H, step):
+    """One clamped cubic B-spline face with the grid heights as poles, plus a
+    bilinear interpolator of the grid."""
+    from OCP.Geom import Geom_BSplineSurface
+    from OCP.TColgp import TColgp_Array2OfPnt
+    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
     nu, nv = len(xs), len(ys)
     poles = TColgp_Array2OfPnt(1, nu, 1, nv)
     for i in range(nu):
@@ -308,6 +318,61 @@ def blob_heightfield(boxes, base_z, wall, k, bb, step, flat_edge=None, band=(0.9
         return float(H[i0, j0] * (1 - fi) * (1 - fj) + H[i0 + 1, j0] * fi * (1 - fj) +
                      H[i0, j0 + 1] * (1 - fi) * fj + H[i0 + 1, j0 + 1] * fi * fj)
     return dict(face=face, zmax=float(H.max()) + 0.5, at=at, H=H, xs=xs, ys=ys)
+
+
+def pillow_heightfield(regions, base_z, bb, step, flank_w, blend, flat_edge=None, band=(0.9, 1.6), cover=()):
+    """Height map of flat-topped pads ("pillows"): every region (planar faces
+    at one level) is exactly flat inside and falls to the plate along one
+    S-shaped flank whose steepest slope is `angle`; regions are combined with
+    a polynomial smooth max of radius `blend` (fillets where flanks meet).
+    Plateaus stay exactly flat, so a slicer sees one clean top per pad."""
+    import numpy as np
+    x0, y0, _, x1, y1, _ = bb
+    xs = np.arange(x0 - 2.0, x1 + 2.0 + step * 0.5, step)
+    ys = np.arange(y0 - 2.0, y1 + 2.0 + step * 0.5, step)
+    X, Y = np.meshgrid(xs, ys, indexing="ij")
+    H = np.full(X.shape, float(base_z))
+    for faces, level in sorted(regions, key=lambda r: r[1]):
+        dL = level - base_z
+        if dL <= 1e-6 or not faces:
+            continue
+        # one flank width for every pad (same edge profile whatever the
+        # height), never steeper than 78 degrees
+        w = max(flank_w, 1.5 * dL / math.tan(math.radians(78)))
+        d = region_sdf(faces, X, Y, spacing=0.08, reach=w + blend + 1.0)
+        s_ = np.clip(d / w, 0.0, 1.0)
+        h = base_z + dL * (1.0 - s_ * s_ * (3.0 - 2.0 * s_))
+        hard = np.maximum(H, h)
+        if blend > 1e-3:
+            # fillet only where two pads' flanks meet: both above the plate
+            # (against the plate itself the smooth max would lift the whole
+            # plate by blend/4 for every pad)
+            g = np.maximum(blend - np.abs(H - h), 0.0)
+            g = np.where((H > base_z + 1e-6) & (h > base_z + 1e-6), g, 0.0)
+            g = np.minimum(g, np.minimum(H, h) - base_z)        # fades out at the toe
+            g = np.maximum(g, 0.0)
+            soft = hard + g * g / (4.0 * blend)
+        else:
+            soft = hard
+        # the plateau itself stays exactly at its level: the smooth max only
+        # rounds the creases where flanks meet, never lifts a flat top
+        H = np.where(d <= 0, hard, soft)
+    if flat_edge is not None and len(flat_edge):
+        Q = np.column_stack([X.ravel(), Y.ravel()])
+        dq = np.full(len(Q), np.inf)
+        for i in range(0, len(flat_edge), 1024):
+            ch = flat_edge[i:i + 1024]
+            dq = np.minimum(dq, np.sqrt(((Q[:, None, :] - ch[None, :, :]) ** 2).sum(-1)).min(1))
+        tt = np.clip((dq.reshape(X.shape) - band[0]) / band[1], 0, 1)
+        H = base_z + (H - base_z) * tt * tt * (3 - 2 * tt)
+    # never thinner than the wall over a part: the surface stays outside the
+    # part box swept by a sphere of radius `wall` (the minimal shell)
+    for bx0, by0, bx1, by1, ztop, wall in cover:
+        dx = np.maximum(np.maximum(bx0 - X, X - bx1), 0.0)
+        dy = np.maximum(np.maximum(by0 - Y, Y - by1), 0.0)
+        r2 = wall * wall - dx * dx - dy * dy
+        H = np.where(r2 > 0, np.maximum(H, ztop + np.sqrt(np.maximum(r2, 0.0))), H)
+    return grid_surface(xs, ys, np.maximum(H, base_z), step)
 
 
 def region_sdf(faces, X, Y, spacing=0.12, reach=4.0):
@@ -861,10 +926,11 @@ _CACHE = {}
 _CACHE_MAX = 24
 VIEW_ONLY = {"quality"}
 BOTTOM_ONLY = {"flangeBot", "silhouette", "melt", "bottomRise", "silGrow", "silR", "logo", "logoW", "logoH",
-               "logoX", "logoY", "nut"}
+               "logoX", "logoY", "nut", "logoMelt"}
 FLEX = {"flexDir", "flexL", "flexW", "flexT", "flexSlot", "flexTip"}
 TOP_ONLY = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "ledMode", "ledSkin", "gridStep", "keyRise",
-            "btnMode", "btnPrint", "cavityGrow", "cavityMerge", "layerH"} | FLEX
+            "btnMode", "btnPrint", "cavityGrow", "cavityMerge", "layerH", "surface", "flankW", "blend",
+            "levelMerge"} | FLEX
 # top parameters applied after the base stage (openings, holes, slot, rim fillets)
 TOP_FINAL = {"usbW", "usbH", "auxD", "openFillet", "headRecess", "screwD", "holeInset", "slotL", "slotW",
              "slotR", "slotFillet", "slotEdge", "keyRise"} | FLEX
@@ -920,6 +986,10 @@ def build(P, D):
     if T + c + 0.6 > plateTop:
         plateTop = T + c + 0.6
         warnings.append(f"판 윗면을 보드를 덮도록 {plateTop:.1f} mm로 올림")
+    if P["blob"] and P["surface"] == "pillow":
+        # the plate's own top is part of the B-spline surface too: keep it
+        # off a slice plane like the pad tops (moves it up by at most 0.2)
+        plateTop = split + on_layer(plateTop - split)
     j1, j2, sw, led = parts["J1"], parts["J2"], parts["SW1"], parts["D4"]
     lip = P["lip"]
     usbFace, auxFace = j1[1], j2[1]
@@ -1145,6 +1215,58 @@ def build(P, D):
                        split + on_layer(m["top"] + c + t + 0.1 - split) - (t + 0.1)) for m in members]
         make_hf = lambda gs: blob_heightfield(blob_boxes, plateTop, t + 0.1, k, bbox(plate_face), gs,
                                               flat_edge=rim[keep], band=(P["plateEdge"] + 0.3, 1.6))
+        if P["surface"] == "pillow":
+            # pillows: per group, one flat region per level. Levels are the
+            # members' cover heights on the layer grid; levels closer than
+            # levelMerge collapse to the higher one, and pads of one level
+            # nearer than `gap` share one plateau instead of a saddle
+            regions = []
+            # flat top: the part box grown by pad_e (less than the wall; the
+            # flank's upper shoulder still keeps `wall` over the box edge,
+            # checked by the cover envelope); front pads run past the face
+            pad_e = 0.6 * t
+            pad_top = {}
+            for m in members:
+                x0_, y0_, x1_, y1_ = m["box"]
+                hx_, hy_ = (x1_ - x0_) / 2 + pad_e, (y1_ - y0_) / 2 + pad_e
+                rr_ = min(P["cornerR"], hx_, hy_)
+                if m["front"]:
+                    yb_, yt_ = m["clip"] - 2.0 - rr_, (y0_ + y1_) / 2 + hy_
+                    f_ = rrect_face((x0_ + x1_) / 2, (yb_ + yt_) / 2, hx_, (yt_ - yb_) / 2, rr_)
+                    pad_top[m["ref"]] = items(common(f_, rect_face(-1e3, m["clip"] - 2.0, 1e3, 1e3)), TopAbs_FACE)[0]
+                else:
+                    pad_top[m["ref"]] = rrect_face((x0_ + x1_) / 2, (y0_ + y1_) / 2, hx_, hy_, rr_)
+            for r_ in sorted(set(root(i) for i in range(len(members)))):
+                group = [m for i, m in enumerate(members) if root(i) == r_]
+                lv = {m["ref"]: split + on_layer(m["top"] + c + t + 0.1 - split) for m in group}
+                # a pad joins its nearest taller neighbour (within `gap`) when
+                # the step between them is under levelMerge: neighbours only,
+                # so one tall connector never drags the whole group up
+                near = {m["ref"]: [n["ref"] for n in group if n is not m and BRepExtrema_DistShapeShape(
+                    pad_top[m["ref"]], pad_top[n["ref"]]).Value() < P["gap"]] for m in group}
+                for _ in range(len(group)):
+                    changed = False
+                    for m in sorted(group, key=lambda m: lv[m["ref"]]):
+                        ups = [lv[n] for n in near[m["ref"]] if 1e-6 < lv[n] - lv[m["ref"]] < P["levelMerge"]]
+                        if ups:
+                            lv[m["ref"]] = min(ups)
+                            changed = True
+                    if not changed:
+                        break
+                for L_ in sorted(set(lv.values()), reverse=True):
+                    # only pads at this level bridge each other: closing all
+                    # pads at or above it turned the whole board into one
+                    # low terrace
+                    feet = [pad_top[m["ref"]] for m in group if abs(lv[m["ref"]] - L_) < 1e-6]
+                    regions.append((closing(feet, P["gap"] / 2), L_))
+            # the flank ends where the old melted pad ended (m["base"]), so
+            # the plate outline, screws and tabs keep their places
+            flank_w = min(P["flankW"], t + 0.5 * P["organic"] + 0.3 - pad_e)
+            cover = [(m["box"][0] - c, (m["clip"] - 3.0) if m["front"] else m["box"][1] - c, m["box"][2] + c,
+                      m["box"][3] + c, m["top"] + c, t) for m in members]
+            make_hf = lambda gs: pillow_heightfield(regions, plateTop, bbox(plate_face), gs, flank_w,
+                                                    P["blend"], flat_edge=rim[keep],
+                                                    band=(P["plateEdge"] + 0.3, 1.6), cover=cover)
         hf = make_hf(P["gridStep"])
     else:
         for r_ in sorted(set(root(i) for i in range(len(members)))):
@@ -1313,9 +1435,14 @@ def build(P, D):
             bgroups_ = [("판 모서리", P["plateEdge"], on_outline_bottom),
                         ("판 이음매", P["seam"], both(at_z(split), lambda *a: True))]
 
+            logo_h = on_layer(split - zlogo + P["logoH"]) - (split - zlogo)
+            # the logo either melts into the silhouette, or (default) stands on
+            # it as a crisp straight-walled emboss: melted, a 16 mm logo turns
+            # into soft mounds that print as stacked rings
+            melt_logo = lfaces if P["logoMelt"] else []
+
             def bottom_body(step_):
-                logo_h = on_layer(split - zlogo + P["logoH"]) - (split - zlogo)
-                bh_ = melt_bottom(sils, lfaces, plateBot, rise, zlogo, logo_h, P["organic"],
+                bh_ = melt_bottom(sils, melt_logo, plateBot, rise, zlogo, logo_h, P["organic"],
                                   bbox(plate_face), step_)
                 b_ = BRepPrimAPI_MakePrism(bh_["face"], gp_Vec(0, 0, split - bh_["zmin"] + 5)).Shape()
                 return unify(common(b_, extrude(plate_face, bh_["zmin"] - 2, split)))
@@ -1337,6 +1464,10 @@ def build(P, D):
                     pass
             if bottom is None:
                 bottom = fillet(bottom_body(base_step), bgroups_, warn_bot, "하판")
+            if lfaces and not P["logoMelt"]:
+                logo = [BRepPrimAPI_MakePrism(moved(f, dz=zlogo + 0.3), gp_Vec(0, 0, -(logo_h + 0.3))).Shape()
+                        for f in lfaces]
+                bottom = fuse([bottom] + logo)
         else:
             solids = [plate_half(plateBot, split, warn_bot)]
             for s_ in sils:
@@ -1353,7 +1484,13 @@ def build(P, D):
                 bottom = fuse([bottom] + logo)
 
     # ---- pockets: board + every part, with clearance; connectors stop at their face
-    pockets = [box(bx0 - c, by0 - cf, 0, bx1 + c, by1 + c, T + c)]
+    # thickness slack: the board rests on the bottom floor and the top shell
+    # only bears on it at the H1 post, which stops `boardGapZ` above the
+    # board top (PCB thickness tolerance, print error, warp)
+    gz = P["boardGapZ"]
+    if abs(gz - c) < 0.02:
+        gz += 0.025                     # off the board pocket's ceiling plane
+    pockets = [box(bx0 - c, by0 - cf, 0, bx1 + c, by1 + c, T + max(c, gz + 0.05))]
     # parts under a pad keep a pocket that follows them (the pad surface is
     # shaped around them); small parts under the flat plate get coarse,
     # merged steps instead: footprints grown by `cavityGrow`, ceilings rounded
@@ -1442,7 +1579,7 @@ def build(P, D):
         pocket = fuse(pockets, merge=False)
         if P["h1"] in ("pin", "dowel") and h1:
             # press post: the top shell bears on the board around H1
-            pocket = cut(pocket, [zcyl(h1["x"], h1["y"], 2.2, T - 0.01, plateTop)], merge=False)
+            pocket = cut(pocket, [zcyl(h1["x"], h1["y"], 2.2, T + gz, plateTop)], merge=False)
         pocket = unify_safe(pocket)
     # H1 dowel: a loose 1.75 mm filament piece in blind holes in both shells,
     # so both shells keep a completely flat face for the print bed
@@ -1568,7 +1705,7 @@ def build(P, D):
         # shortest standard screw whose tip runs at least 3/4 of the way
         # through the nut (the nut sits against its pocket's ceiling)
         need = total - cb_depth - nut_depth + 0.75 * nut_phys
-        std = next((v for v in lengths if v >= need - 1e-6), lengths[-1])
+        std = next((v for v in lengths if v >= need - 0.1), lengths[-1])   # 0.1 short is fine
     else:
         std = next((v for v in lengths if v >= total - cb_depth + nut_t + 0.5), lengths[-1])
     ck_depth = (head_d - sd) / 2 + 0.1 if recess == "countersink" else 0.0   # 90 degree cone

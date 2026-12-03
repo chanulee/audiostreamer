@@ -64,6 +64,11 @@
 
     <h2>패드 (아일랜드)</h2>
     <label class="check"><input type="checkbox" id="blob" checked> 오가닉 덩어리: 부품마다 제 높이로 부드럽게 녹아 붙은 하나의 곡면 (끄면 평평한 아일랜드)</label>
+    <div class="row"><label><span>오가닉 곡면 방식</span></label>
+      <select id="surface">
+        <option value="pillow">필로우: 패드마다 정확히 평평한 윗면 + 같은 옆면 곡선, 가까운 패드는 한 판으로 (출력 깔끔)</option>
+        <option value="melt">녹임: 부품 상자를 smooth union으로 녹임 (예전 방식)</option>
+      </select></div>
     <div id="islandRows"></div>
     <h2>상판 안쪽</h2>
     <div id="cavityRows"></div>
@@ -82,6 +87,7 @@
 
     <h2>로고 (하판 양각)</h2>
     <label class="check"><input type="checkbox" id="logo" checked> LOVELACE 로고 (아래에서 읽히게 좌우 반전)</label>
+    <label class="check"><input type="checkbox" id="logoMelt" checked> 로고도 녹임 (끄면 옆면이 곧은 또렷한 양각)</label>
     <div id="logoRows"></div>
 
     <h2>고리 구멍</h2>
@@ -138,6 +144,12 @@
     <label class="check"><input type="checkbox" id="showHw" checked> M2 나사·너트</label>
     <label class="check"><input type="checkbox" id="clip"> 단면 (X 방향)</label>
 
+    <h2>전체 모델 (조립 상태: 상판·하판·버튼·PCBA·나사)</h2>
+    <div class="btns">
+      <button id="dlGlb">전체 모델 GLB</button>
+      <button id="dlStl">전체 모델 STL</button>
+    </div>
+    <div class="sub">GLB는 부품마다 이름·색이 들어간 glTF (미터 단위, Y 위). 웹 렌더러에 넣을 때 쓰세요. STL은 한 덩어리 메시(mm).</div>
     <h2>내보내기 (누르면 그때 STEP/STL을 out/에 쓰고 내려받음)</h2>
     <div class="btns" id="files"></div>
     <h2>현재 값</h2>
@@ -150,20 +162,24 @@ import * as THREE from './vendor/three/build/three.module.js';
 
 const SLIDERS = {
   cavityRows: [
-    ['cavityGrow', '안쪽 여유 (작은 부품)', 0, 2, 0.1, 1.4, 'mm', '패드 밖 작은 부품 자리를 공차보다 이만큼 더 넓게. 0이고 합치기도 0이면 부품마다 딱 맞는 자리'],
+    ['cavityGrow', '안쪽 여유 (작은 부품)', 0, 2, 0.1, 1.6, 'mm', '패드 밖 작은 부품 자리를 공차보다 이만큼 더 넓게. 0이고 합치기도 0이면 부품마다 딱 맞는 자리'],
     ['cavityMerge', '안쪽 합치기 거리', 0, 4, 0.1, 1.5, 'mm', '이 두 배보다 가까운 자리끼리 하나로 합침. 천장 높이는 0.4 mm 단위로 올림'],
   ],
   islandRows: [
     ['wall', '살 두께', 0.6, 4, 0.1, 1.8, 'mm', '부품 외곽에서 패드 옆면까지', 0.8],
     ['organic', '녹임 반경', 0, 6, 0.1, 3.0, 'mm', '오가닉: 부품끼리·판과 녹아 붙는 정도 / 아일랜드: 오목 모서리 반경'],
+    ['flankW', '패드 옆면 폭 (필로우)', 0.8, 4, 0.1, 2.0, 'mm', '평평한 윗면 가장자리에서 판까지 옆면 S 곡선의 폭. 모든 패드에 같은 값 (예전 패드 외곽을 넘지 않게 자동으로 제한)'],
+    ['blend', '패드 만나는 곳 필렛 (필로우)', 0, 2.5, 0.1, 1.5, 'mm', '두 패드 옆면이 만나는 골을 둥글게'],
+    ['levelMerge', '높이 합치기 (필로우)', 0, 2.5, 0.05, 1.0, 'mm', '바로 옆(연결 거리 안) 더 높은 패드와 차이가 이보다 작으면 그 높이로 맞춤 (단 수를 줄임, 1.5 넘으면 큰 판 하나로 합쳐짐)'],
     ['gridStep', '곡면 제어점 간격 (오가닉)', 0.5, 0.9, 0.05, 0.8, 'mm', '작을수록 높이맵을 촘촘히 따름·느림'],
     ['layerH', '출력 레이어 높이', 0, 0.32, 0.04, 0.2, 'mm', '패드 윗면·하판 실루엣·로고 면을 슬라이스 면 사이(분할면에서 n층 + 1/4층)에 둠: 평평한 윗면에 한 층이 얼룩처럼 더 생기지 않게 · 0이면 끔'],
-    ['cornerR', '패드 코너 반경 (아일랜드)', 0.8, 6, 0.1, 3.0, 'mm', ''],
-    ['gap', '연결 거리', 0, 8, 0.1, 3.5, 'mm', '이보다 가까운 패드끼리 한 덩어리'],
-    ['topFillet', '패드 윗모서리 필렛 (아일랜드)', 0, 3, 0.1, 1.6, 'mm', ''],
-    ['baseFillet', '패드 밑 필렛', 0, 3, 0.1, 1.2, 'mm', '패드·실루엣이 판과 만나는 안쪽 모서리'],
+    ['cornerR', '패드 코너 반경 (아일랜드)', 0.8, 6, 0.1, 1.6, 'mm', ''],
+    ['gap', '연결 거리', 0, 8, 0.1, 3.0, 'mm', '이보다 가까운 패드끼리 한 덩어리'],
+    ['topFillet', '패드 윗모서리 필렛 (아일랜드)', 0, 3, 0.1, 0.8, 'mm', ''],
+    ['baseFillet', '패드 밑 필렛', 0, 3, 0.1, 0.4, 'mm', '패드·실루엣이 판과 만나는 안쪽 모서리'],
     ['skin', '판이 덮는 최소 두께', 0.2, 2, 0.1, 0.8, 'mm', '이보다 얇게 덮이는 부품은 패드로 올림', 0.6],
     ['clear', '공차', 0.05, 0.8, 0.05, 0.4, 'mm', '부품·보드와 안쪽 면 사이 (레진은 0.2까지 줄여도 됨)', 0.2],
+    ['boardGapZ', '보드 두께 방향 여유', 0, 0.8, 0.05, 0.5, 'mm', '보드는 하판 바닥에 앉고, 상판이 보드를 누르는 H1 기둥 끝이 보드 윗면에서 이만큼 떠 있음 (PCB 두께 공차 ±0.16, 출력 오차, 휨)'],
   ],
   plateRows: [
     ['flangeTop', '판 윗면 높이', 2.5, 7, 0.1, 4.0, 'mm', '보드 밑면에서 판 윗면까지 (분할 높이를 바꿔도 겉모양은 그대로)'],
@@ -187,7 +203,7 @@ const SLIDERS = {
   ],
   logoRows: [
     ['logoW', '로고 폭', 6, 30, 0.5, 16, 'mm', '', 8],
-    ['logoH', '로고 높이 (양각)', 0.2, 1.5, 0.1, 0.6, 'mm', '', 0.4],
+    ['logoH', '로고 높이 (양각)', 0.2, 1.5, 0.1, 1.0, 'mm', '녹인 로고는 가장자리가 둥글어지니 조금 높게', 0.4],
     ['logoX', '로고 위치 X', -20, 20, 0.5, 0, 'mm', '가장 큰 실루엣 중심 기준'],
     ['logoY', '로고 위치 Y', -20, 20, 0.5, 0, 'mm', ''],
   ],
@@ -228,10 +244,10 @@ const PRESETS = {
   organic: { blob: true, wall: 1.6, organic: 3.0, gap: 3.5 },
   islands: { blob: false, wall: 1.6, cornerR: 1.6, organic: 0, gap: 0, topFillet: 0.8, baseFillet: 0.4 },
 };
-const FLAGS = ['nut', 'ring', 'btn', 'blob', 'silhouette', 'melt', 'logo', 'usbRelief'];
-const SELECTS = ['ringSide', 'ledMode', 'h1', 'headRecess', 'btnMode', 'btnPrint', 'flexDir'];
+const FLAGS = ['nut', 'ring', 'btn', 'blob', 'silhouette', 'melt', 'logo', 'usbRelief', 'logoMelt'];
+const SELECTS = ['ringSide', 'ledMode', 'h1', 'headRecess', 'btnMode', 'btnPrint', 'flexDir', 'surface'];
 const VIEW_ONLY = new Set(['explode', 'opacity', 'clipX']);
-const P = { nut: true, ring: true, btn: true, blob: true, silhouette: true, melt: true, logo: true, usbRelief: false,
+const P = { nut: true, ring: true, btn: true, blob: true, silhouette: true, melt: true, logo: true, usbRelief: false, logoMelt: true, surface: 'pillow',
             ringSide: 'top', ledMode: 'window', h1: 'dowel', headRecess: 'counterbore', btnMode: 'cap', btnPrint: 'inplace', flexDir: '+x' };
 const inputs = {};
 for (const [box, rows] of Object.entries(SLIDERS)) {
@@ -288,6 +304,9 @@ try {
     if (!saved.rev || saved.rev < 17) Object.assign(saved, { reliefW: 11.0 });
     if (!saved.rev || saved.rev < 18) Object.assign(saved, { flangeTop: 4.0 });
     if (!saved.rev || saved.rev < 19) Object.assign(saved, { flangeBot: 1.6, frontWall: 2.0 });
+    if (!saved.rev || saved.rev < 20) Object.assign(saved, { cavityGrow: 1.6, boardGapZ: 0.5, gap: 3.0, cornerR: 1.6,
+                                                             topFillet: 0.8, baseFillet: 0.4, skin: 0.8, clear: 0.4 });
+    if (!saved.rev || saved.rev < 21) Object.assign(saved, { logoH: 1.0, logoMelt: true });
     setValues(saved);
   }
 } catch (e) { /* ignore */ }
@@ -345,7 +364,7 @@ function buildHardware(hw) {
     const sock = new THREE.Path(), s = hw.d * 0.75 / Math.sqrt(3);
     for (let i = 0; i < 6; i++) sock[i ? 'lineTo' : 'moveTo'](s * Math.cos(i * Math.PI / 3), s * Math.sin(i * Math.PI / 3));
     sock.closePath(); head.holes.push(sock);
-    const hg = new THREE.ExtrudeGeometry(head, { depth: hw.head_h, bevelEnabled: true, bevelThickness: 0.15,
+    const hg = new THREE.ExtrudeGeometry(head, { depth: hw.head_h - 0.3, bevelEnabled: true, bevelThickness: 0.15,
                                                 bevelSize: 0.15, bevelSegments: 2, curveSegments: 32 });
     hg.translate(0, 0, 0.15);
     const hm = new THREE.Mesh(hg, steelMat); hm.position.set(x, y, z); hwTop.add(hm);
@@ -500,7 +519,7 @@ function save() {
   const vals = {};
   for (const k of Object.keys(inputs)) vals[k] = P[k];
   for (const k of FLAGS.concat(SELECTS)) vals[k] = P[k];
-  vals.rev = 19;
+  vals.rev = 21;
   localStorage.setItem('as008-case-cad5', JSON.stringify(vals));
   document.getElementById('params').value = JSON.stringify(vals);
 }
@@ -568,6 +587,108 @@ function showFiles() {
       host.appendChild(b);
     }
 }
+
+// ---------- whole-model export (assembled, ignores explode/clip/visibility) ----------
+function assembledParts() {
+  const saved = P.explode; P.explode = 0; applyView();
+  scene.updateMatrixWorld(true);
+  const groups = [
+    ['case_top', [meshes.top], mats.top],
+    ['case_bottom', [meshes.bottom], mats.bottom],
+    ['key_cap', [meshes.button], mats.button],
+    ['pcb_board', [pcb.children[0]], boardMat],
+    ['pcb_parts', [pcb.children[1]], partMat],
+    ['m2_screws', hwTop.children, steelMat],
+    ['m2_nuts', hwBot.children, steelMat],
+  ];
+  const out = [];
+  for (const [name, list, mat] of groups) {
+    const pos = [], nrm = [];
+    for (const m of list) {
+      if (!m || (m.userData.ok === false) || !m.geometry.attributes.position) continue;
+      if (m === meshes.top || m === meshes.bottom || m === meshes.button) if (!m.userData.ok) continue;
+      let g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      if (!g.attributes.normal) g.computeVertexNormals();
+      g.applyMatrix4(m.matrixWorld);
+      pos.push(g.attributes.position.array); nrm.push(g.attributes.normal.array);
+      g.dispose();
+    }
+    const n = pos.reduce((a, b) => a + b.length, 0);
+    if (!n) continue;
+    const P_ = new Float32Array(n), N_ = new Float32Array(n);
+    let o = 0;
+    for (let i = 0; i < pos.length; i++) { P_.set(pos[i], o); N_.set(nrm[i], o); o += pos[i].length; }
+    out.push({ name, pos: P_, nrm: N_, mat });
+  }
+  P.explode = saved; applyView();
+  return out;
+}
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function exportGlb() {
+  const parts = assembledParts();
+  const bufs = [], views = [], accessors = [], meshesJ = [], nodes = [], materials = [];
+  let off = 0;
+  const addView = (arr) => {
+    bufs.push(arr); views.push({ buffer: 0, byteOffset: off, byteLength: arr.byteLength, target: 34962 });
+    off += arr.byteLength; return views.length - 1;
+  };
+  parts.forEach((p, i) => {
+    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    for (let k = 0; k < p.pos.length; k += 3)
+      for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], p.pos[k + a]); mx[a] = Math.max(mx[a], p.pos[k + a]); }
+    const cnt = p.pos.length / 3;
+    accessors.push({ bufferView: addView(p.pos), componentType: 5126, count: cnt, type: 'VEC3', min: mn, max: mx });
+    accessors.push({ bufferView: addView(p.nrm), componentType: 5126, count: cnt, type: 'VEC3' });
+    const c = p.mat.color;
+    materials.push({ name: p.name, pbrMetallicRoughness: {
+      baseColorFactor: [c.r, c.g, c.b, 1], metallicFactor: p.mat.metalness ?? 0, roughnessFactor: p.mat.roughness ?? 0.8 },
+      doubleSided: true });
+    meshesJ.push({ name: p.name, primitives: [{ attributes: { POSITION: 2 * i, NORMAL: 2 * i + 1 }, material: i }] });
+    nodes.push({ name: p.name, mesh: i });
+  });
+  // millimetres, Z up -> glTF metres, Y up
+  nodes.push({ name: 'LOVELACE_AS-008', children: parts.map((_, i) => i), scale: [0.001, 0.001, 0.001],
+               rotation: [-Math.SQRT1_2, 0, 0, Math.SQRT1_2] });
+  const json = { asset: { version: '2.0', generator: 'LOVELACE AS-008 case designer' }, scene: 0,
+                 scenes: [{ nodes: [nodes.length - 1] }], nodes, meshes: meshesJ, materials, accessors,
+                 bufferViews: views, buffers: [{ byteLength: off }] };
+  let jb = new TextEncoder().encode(JSON.stringify(json));
+  const jpad = (4 - jb.length % 4) % 4;
+  const jfull = new Uint8Array(jb.length + jpad); jfull.set(jb); jfull.fill(0x20, jb.length);
+  const total = 12 + 8 + jfull.length + 8 + off;
+  const head = new DataView(new ArrayBuffer(20));
+  head.setUint32(0, 0x46546C67, true); head.setUint32(4, 2, true); head.setUint32(8, total, true);
+  head.setUint32(12, jfull.length, true); head.setUint32(16, 0x4E4F534A, true);
+  const bh = new DataView(new ArrayBuffer(8));
+  bh.setUint32(0, off, true); bh.setUint32(4, 0x004E4942, true);
+  return new Blob([head, jfull, bh, ...bufs], { type: 'model/gltf-binary' });
+}
+function exportStl() {
+  const parts = assembledParts();
+  const nt = parts.reduce((a, p) => a + p.pos.length / 9, 0);
+  const buf = new ArrayBuffer(84 + nt * 50), dv = new DataView(buf);
+  new TextEncoder().encodeInto('LOVELACE AS-008 assembly (mm)', new Uint8Array(buf, 0, 80));
+  dv.setUint32(80, nt, true);
+  let o = 84;
+  for (const p of parts)
+    for (let t = 0; t < p.pos.length; t += 9) {
+      const a = p.pos, ux = a[t + 3] - a[t], uy = a[t + 4] - a[t + 1], uz = a[t + 5] - a[t + 2];
+      const vx = a[t + 6] - a[t], vy = a[t + 7] - a[t + 1], vz = a[t + 8] - a[t + 2];
+      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const L = Math.hypot(nx, ny, nz) || 1;
+      dv.setFloat32(o, nx / L, true); dv.setFloat32(o + 4, ny / L, true); dv.setFloat32(o + 8, nz / L, true);
+      for (let k = 0; k < 9; k++) dv.setFloat32(o + 12 + k * 4, a[t + k], true);
+      o += 50;
+    }
+  return new Blob([buf], { type: 'model/stl' });
+}
+document.getElementById('dlGlb').onclick = () => download(exportGlb(), 'lovelace-as-008-assembly.glb');
+document.getElementById('dlStl').onclick = () => download(exportStl(), 'lovelace-as-008-assembly.stl');
+window.__case_export = { assembledParts, exportGlb, exportStl };
 
 (async () => {
   const [board, parts] = await Promise.all([
